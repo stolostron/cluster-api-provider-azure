@@ -25,6 +25,7 @@ import (
 	asocontainerservicev1 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20250801"
 	asocontainerservicev1preview "github.com/Azure/azure-service-operator/v2/api/containerservice/v20251002preview"
 	asocontainerservicev1hub "github.com/Azure/azure-service-operator/v2/api/containerservice/v20260501/storage"
+	asocontainerservicev1latest "github.com/Azure/azure-service-operator/v2/api/containerservice/v20260501"
 	"github.com/Azure/azure-service-operator/v2/pkg/genruntime"
 	"github.com/google/go-cmp/cmp"
 	. "github.com/onsi/gomega"
@@ -844,6 +845,42 @@ func TestSetAgentPoolProfilesFromAgentPools(t *testing.T) {
 		g.Expect(hubPool.Spec.ArtifactStreamingProfile).To(Equal(&asocontainerservicev1hub.AgentPoolArtifactStreamingProfile{Enabled: ptr.To(true)}))
 		g.Expect(hubPool.Spec.LocalDNSProfile).To(Equal(&asocontainerservicev1hub.LocalDNSProfile{Mode: ptr.To("Preferred")}))
 		g.Expect(hubPool.Spec.NodeImageVersion).To(Equal(ptr.To("2026.10.01")))
+
+		err := setAgentPoolProfilesFromAgentPools(mc, pools)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(cmp.Diff(expected, mc.Spec.AgentPoolProfiles)).To(BeEmpty())
+	})
+
+	t.Run("latest copies new agent pool profile fields", func(t *testing.T) {
+		g := NewGomegaWithT(t)
+
+		mc := &asocontainerservicev1latest.ManagedCluster{}
+		pools := []conversion.Convertible{
+			&asocontainerservicev1latest.ManagedClustersAgentPool{
+				Spec: asocontainerservicev1latest.ManagedClustersAgentPool_Spec{
+					AzureName: "pool0",
+					ArtifactStreamingProfile: &asocontainerservicev1latest.AgentPoolArtifactStreamingProfile{
+						Enabled: ptr.To(true),
+					},
+					LocalDNSProfile: &asocontainerservicev1latest.LocalDNSProfile{
+						Mode: ptr.To(asocontainerservicev1latest.LocalDNSProfile_Mode_Required),
+					},
+					NodeImageVersion: ptr.To("AKSUbuntu-2026.11.01"),
+				},
+			},
+		}
+		expected := []asocontainerservicev1latest.ManagedClusterAgentPoolProfile{
+			{
+				Name: ptr.To("pool0"),
+				ArtifactStreamingProfile: &asocontainerservicev1latest.AgentPoolArtifactStreamingProfile{
+					Enabled: ptr.To(true),
+				},
+				LocalDNSProfile: &asocontainerservicev1latest.LocalDNSProfile{
+					Mode: ptr.To(asocontainerservicev1latest.LocalDNSProfile_Mode_Required),
+				},
+				NodeImageVersion: ptr.To("AKSUbuntu-2026.11.01"),
+			},
+		}
 
 		err := setAgentPoolProfilesFromAgentPools(mc, pools)
 		g.Expect(err).NotTo(HaveOccurred())
