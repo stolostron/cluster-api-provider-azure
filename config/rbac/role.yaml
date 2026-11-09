@@ -170,32 +170,13 @@ rules:
   resources:
   - arocontrolplanes
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
-- apiGroups:
-  - controlplane.cluster.x-k8s.io
-  resources:
-  - arocontrolplanes/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - controlplane.cluster.x-k8s.io
-  resources:
-  - arocontrolplanes/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters
-  - aromachinepools
   - azureasomanagedclusters
   - azureasomanagedcontrolplanes
   - azureasomanagedmachinepools
@@ -220,7 +201,6 @@ rules:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters/finalizers
-  - aromachinepools/finalizers
   - azureasomanagedclusters/finalizers
   - azureasomanagedcontrolplanes/finalizers
   - azureasomanagedmachinepools/finalizers
@@ -230,7 +210,6 @@ rules:
   - infrastructure.cluster.x-k8s.io
   resources:
   - aroclusters/status
-  - aromachinepools/status
   - azureasomanagedclusters/status
   - azureasomanagedcontrolplanes/status
   - azureasomanagedmachinepools/status
@@ -266,6 +245,7 @@ rules:
 - apiGroups:
   - keyvault.azure.com
   resources:
+  - vaultkeys
   - vaults
   verbs:
   - create
@@ -274,6 +254,15 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - keyvault.azure.com
+  resources:
+  - vaultkeys/status
+  - vaults/status
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - kubernetesconfiguration.azure.com
@@ -338,34 +327,11 @@ rules:
   resources:
   - bastionhosts/status
   - natgateways/status
+  - networksecuritygroups/status
   - privateendpoints/status
   - privatelinkservices/status
   - virtualnetworks/status
   - virtualnetworkssubnets/status
-  verbs:
-  - get
-  - list
-  - watch
-- apiGroups:
-  - redhatopenshift.azure.com
-  resources:
-  - hcpopenshiftclusters
-  - hcpopenshiftclustersexternalauths
-  - hcpopenshiftclustersnodepools
-  verbs:
-  - create
-  - delete
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
-  - redhatopenshift.azure.com
-  resources:
-  - hcpopenshiftclusters/status
-  - hcpopenshiftclustersexternalauths/status
-  - hcpopenshiftclustersnodepools/status
   verbs:
   - get
   - list

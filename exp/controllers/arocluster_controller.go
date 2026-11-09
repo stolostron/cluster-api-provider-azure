@@ -26,9 +26,12 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/external"
 	"sigs.k8s.io/cluster-api/util"
@@ -46,8 +49,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
-	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 	"sigs.k8s.io/cluster-api-provider-azure/controllers"
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infra "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
@@ -55,14 +56,63 @@ import (
 	"sigs.k8s.io/cluster-api-provider-azure/util/tele"
 )
 
-var errInvalidControlPlaneKind = errors.New("AROCluster cannot be used without AROControlPlane")
+var (
+	errInvalidControlPlaneKind = errors.New("AROCluster cannot be used without AROControlPlane")
+	errUnsupportedResource     = errors.New("unsupported AROCluster resource")
+)
+
+// Reasons for the Ready condition of an AROCluster.
+const (
+	aroClusterReadyReason                   = "Ready"
+	aroClusterInvalidResourcesReason        = "InvalidResources"
+	aroClusterResourcesNotReadyReason       = "ResourcesNotReady"
+	aroClusterWaitingForEndpointReason      = "WaitingForControlPlaneEndpoint"
+	aroClusterWaitingForControlPlaneReason  = "WaitingForControlPlane"
+	aroClusterResourcesReadyReason          = "InfrastructureReady"
+	aroClusterResourcesProvisioningReason   = "ProvisioningInfrastructure"
+	aroClusterDeleteRequeueAfter            = 15 * time.Second
+	aroClusterResourcesReadyMessageNoneSpec = "No infrastructure resources are specified"
+)
+
+// aroClusterResourceKinds are the ASO kinds an AROCluster may manage through spec.resources.
+var aroClusterResourceKinds = func() []schema.GroupKind {
+	kinds := []string{
+		"ResourceGroup.resources.azure.com",
+		"VirtualNetwork.network.azure.com",
+		"VirtualNetworksSubnet.network.azure.com",
+		"NetworkSecurityGroup.network.azure.com",
+		"Vault.keyvault.azure.com",
+		"VaultKey.keyvault.azure.com",
+		"UserAssignedIdentity.managedidentity.azure.com",
+		"RoleAssignment.authorization.azure.com",
+	}
+	gks := make([]schema.GroupKind, 0, len(kinds))
+	for _, kind := range kinds {
+		gks = append(gks, schema.ParseGroupKind(kind))
+	}
+	return gks
+}()
+
+// resourceReconciler reconciles the ASO resources embedded in an owning CAPZ resource.
+type resourceReconciler interface {
+	// Reconcile reconciles resources defined by this object and updates this object's status to reflect the
+	// state of the specified resources.
+	Reconcile(context.Context) error
+
+	// Pause stops ASO from continuously reconciling the specified resources.
+	Pause(context.Context) error
+
+	// Delete begins deleting the specified resources and updates the object's status to reflect the state of
+	// the specified resources.
+	Delete(context.Context) error
+}
 
 // AROClusterReconciler reconciles a AROCluster object.
 type AROClusterReconciler struct {
 	client.Client
 	WatchFilterValue string
 
-	newResourceReconciler func(*infra.AROCluster, []*unstructured.Unstructured) *aroResourceReconciler
+	newResourceReconciler func(*infra.AROCluster, []*unstructured.Unstructured) resourceReconciler
 }
 
 // SetupWithManager sets up the controller with the Manager.
@@ -91,21 +141,10 @@ func (r *AROClusterReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Ma
 		).
 		Watches(
 			&cplane.AROControlPlane{},
-			handler.EnqueueRequestsFromMapFunc(aroControlPlaneToAroClusterMap(r.Client, log)),
+			handler.EnqueueRequestsFromMapFunc(aroControlPlaneToAROClusterMap(r.Client, log)),
 			builder.WithPredicates(
 				predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, r.WatchFilterValue),
-				predicate.Funcs{
-					CreateFunc: func(ev event.CreateEvent) bool {
-						controlPlane := ev.Object.(*cplane.AROControlPlane)
-						return controlPlane.Status.APIURL != ""
-					},
-					UpdateFunc: func(ev event.UpdateEvent) bool {
-						oldControlPlane := ev.ObjectOld.(*cplane.AROControlPlane)
-						newControlPlane := ev.ObjectNew.(*cplane.AROControlPlane)
-						return (oldControlPlane.Status.APIURL != newControlPlane.Status.APIURL) ||
-							(oldControlPlane.Status.Ready != newControlPlane.Status.Ready)
-					},
-				},
+				aroControlPlaneAvailabilityChanged(),
 			),
 		).
 		Build(r)
@@ -120,19 +159,37 @@ func (r *AROClusterReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Ma
 		PredicateLogger: &log,
 	}
 
-	r.newResourceReconciler = func(aroCluster *infra.AROCluster, resources []*unstructured.Unstructured) *aroResourceReconciler {
-		return &aroResourceReconciler{
-			Client:    r.Client,
-			resources: resources,
-			owner:     aroCluster,
-			watcher:   externalTracker,
-		}
+	r.newResourceReconciler = func(aroCluster *infra.AROCluster, resources []*unstructured.Unstructured) resourceReconciler {
+		return controllers.NewResourceReconciler(r.Client, resources, aroCluster, externalTracker)
 	}
 
 	return nil
 }
 
-func aroControlPlaneToAroClusterMap(c client.Client, log logr.Logger) handler.MapFunc {
+// aroControlPlaneAvailabilityChanged passes AROControlPlane events that can change whether its AROCluster is
+// ready: creation, deletion (including the deletion timestamp being set), and changes of the API URL or readiness.
+func aroControlPlaneAvailabilityChanged() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		UpdateFunc: func(ev event.UpdateEvent) bool {
+			oldControlPlane, okOld := ev.ObjectOld.(*cplane.AROControlPlane)
+			newControlPlane, okNew := ev.ObjectNew.(*cplane.AROControlPlane)
+			if !okOld || !okNew {
+				return false
+			}
+			return oldControlPlane.Status.APIURL != newControlPlane.Status.APIURL ||
+				oldControlPlane.Status.Ready != newControlPlane.Status.Ready ||
+				oldControlPlane.DeletionTimestamp.IsZero() != newControlPlane.DeletionTimestamp.IsZero()
+		},
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+// aroControlPlaneToAROClusterMap maps an AROControlPlane to the AROCluster referenced as the infrastructure of the
+// Cluster that owns it. It maps every event, including deletion and the loss of the API URL, so the AROCluster can
+// reflect that the control plane is unavailable.
+func aroControlPlaneToAROClusterMap(c client.Client, log logr.Logger) handler.MapFunc {
 	return func(ctx context.Context, o client.Object) []reconcile.Request {
 		aroControlPlane, ok := o.(*cplane.AROControlPlane)
 		if !ok {
@@ -140,17 +197,7 @@ func aroControlPlaneToAroClusterMap(c client.Client, log logr.Logger) handler.Ma
 			return nil
 		}
 
-		log := log.WithValues("objectMapper", "arocpToaroc", "AROcontrolplane", klog.KRef(aroControlPlane.Namespace, aroControlPlane.Name))
-
-		if !aroControlPlane.ObjectMeta.DeletionTimestamp.IsZero() {
-			log.Info("AROControlPlane has a deletion timestamp, skipping mapping")
-			return nil
-		}
-
-		if aroControlPlane.Status.APIURL == "" {
-			log.V(4).Info("AROControlPlane has no control plane endpoint, skipping mapping")
-			return nil
-		}
+		log := log.WithValues("objectMapper", "aroControlPlaneToAROCluster", "AROControlPlane", klog.KRef(aroControlPlane.Namespace, aroControlPlane.Name))
 
 		cluster, err := util.GetOwnerCluster(ctx, c, aroControlPlane.ObjectMeta)
 		if err != nil {
@@ -158,7 +205,7 @@ func aroControlPlaneToAroClusterMap(c client.Client, log logr.Logger) handler.Ma
 			return nil
 		}
 		if cluster == nil {
-			log.Info("no owning cluster, skipping mapping")
+			log.V(4).Info("no owning cluster, skipping mapping")
 			return nil
 		}
 
@@ -183,10 +230,21 @@ func aroControlPlaneToAroClusterMap(c client.Client, log logr.Logger) handler.Ma
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aroclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aroclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=infrastructure.cluster.x-k8s.io,resources=aroclusters/finalizers,verbs=update
+// +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=arocontrolplanes,verbs=get;list;watch
+// ASO kinds supported in spec.resources. ResourceGroup, VirtualNetwork and VirtualNetworksSubnet are already granted
+// for the AzureCluster and AzureManagedControlPlane controllers.
+// +kubebuilder:rbac:groups=network.azure.com,resources=networksecuritygroups,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=network.azure.com,resources=networksecuritygroups/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=keyvault.azure.com,resources=vaults;vaultkeys,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=keyvault.azure.com,resources=vaults/status;vaultkeys/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=managedidentity.azure.com,resources=userassignedidentities,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=managedidentity.azure.com,resources=userassignedidentities/status,verbs=get;list;watch
+// +kubebuilder:rbac:groups=authorization.azure.com,resources=roleassignments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=authorization.azure.com,resources=roleassignments/status,verbs=get;list;watch
 
 // Reconcile reconciles an AROCluster.
 func (r *AROClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, resultErr error) {
-	ctx, log, done := tele.StartSpanWithLogger(ctx,
+	ctx, _, done := tele.StartSpanWithLogger(ctx,
 		"controllers.AROClusterReconciler.Reconcile",
 		tele.KVP("namespace", req.Namespace),
 		tele.KVP("name", req.Name),
@@ -194,9 +252,6 @@ func (r *AROClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	)
 	defer done()
 
-	_ = log.WithValues("namespace", req.Namespace, "AROCluster", req.Name)
-
-	// Fetch the AROCluster instance
 	aroCluster := &infra.AROCluster{}
 	err := r.Get(ctx, req.NamespacedName, aroCluster)
 	if err != nil {
@@ -215,15 +270,14 @@ func (r *AROClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 	}()
 
-	aroCluster.Status.Ready = false
-
-	// Fetch the Cluster.
+	// Status.Ready is only updated from an actual readiness observation in reconcileNormal, so pausing or a
+	// transient error keeps the last observed value.
 	cluster, err := util.GetOwnerCluster(ctx, r.Client, aroCluster.ObjectMeta)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 
-	if cluster != nil && cluster.Spec.Paused != nil && *cluster.Spec.Paused ||
+	if cluster != nil && ptr.Deref(cluster.Spec.Paused, false) ||
 		annotations.HasPaused(aroCluster) {
 		return r.reconcilePaused(ctx, aroCluster)
 	}
@@ -239,6 +293,14 @@ func matchesAROControlPlaneAPIGroup(apiGroup string) bool {
 	return apiGroup == cplane.GroupVersion.Group
 }
 
+// reconcileNormal reconciles the embedded resources and derives the AROCluster readiness:
+//   - the ResourcesReady condition is true when every resource in spec.resources is ready (or none is specified)
+//     and no previously owned resource is still being deleted;
+//   - the control plane endpoint is copied from AROControlPlane.Status.APIURL whenever a valid URL is observed,
+//     and is kept when the URL is temporarily unavailable;
+//   - Status.Ready and the Ready condition are true when ResourcesReady is true, the endpoint is set and the
+//     AROControlPlane is ready;
+//   - Status.Initialization.Provisioned is set to true the first time the AROCluster is ready and is never reset.
 func (r *AROClusterReconciler) reconcileNormal(ctx context.Context, aroCluster *infra.AROCluster, cluster *clusterv1.Cluster) (ctrl.Result, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx,
 		"controllers.AROClusterReconciler.reconcileNormal",
@@ -251,10 +313,11 @@ func (r *AROClusterReconciler) reconcileNormal(ctx context.Context, aroCluster *
 		return ctrl.Result{}, nil
 	}
 	controlPlaneRef := cluster.Spec.ControlPlaneRef
-	if !controlPlaneRef.IsDefined() ||
-		!matchesAROControlPlaneAPIGroup(controlPlaneRef.APIGroup) ||
-		controlPlaneRef.Kind != cplane.AROControlPlaneKind {
-		return ctrl.Result{}, reconcile.TerminalError(errInvalidControlPlaneKind)
+	if !controlPlaneRef.IsDefined() {
+		return ctrl.Result{}, reconcile.TerminalError(fmt.Errorf("%w: Cluster %s/%s has no control plane reference", errInvalidControlPlaneKind, cluster.Namespace, cluster.Name))
+	}
+	if !matchesAROControlPlaneAPIGroup(controlPlaneRef.APIGroup) || controlPlaneRef.Kind != cplane.AROControlPlaneKind {
+		return ctrl.Result{}, reconcile.TerminalError(fmt.Errorf("%w: Cluster %s/%s references %s %s", errInvalidControlPlaneKind, cluster.Namespace, cluster.Name, controlPlaneRef.Kind, controlPlaneRef.APIGroup))
 	}
 
 	needsPatch := controllerutil.AddFinalizer(aroCluster, infra.AROClusterFinalizer)
@@ -263,135 +326,176 @@ func (r *AROClusterReconciler) reconcileNormal(ctx context.Context, aroCluster *
 		return ctrl.Result{Requeue: true}, nil
 	}
 
-	// Reconcile ASO resources if specified
-	if len(aroCluster.Spec.Resources) > 0 {
-		// Skip resource reconciliation if all resources are already ready and the spec
-		// hasn't changed. This prevents unnecessary server-side apply patches that cause
-		// conflicts with ASO controllers (generation bumps and etcd commit failures).
-		// Spec changes are detected by comparing the ResourcesReady condition's
-		// ObservedGeneration with the AROCluster's current Generation.
-		resourcesReadyCond := conditions.Get(aroCluster, infra.ResourcesReadyCondition)
-		specUnchanged := resourcesReadyCond != nil &&
-			resourcesReadyCond.Status == metav1.ConditionTrue &&
-			resourcesReadyCond.ObservedGeneration == aroCluster.Generation
-		if specUnchanged {
-			log.V(4).Info("all resources are ready and spec unchanged, skipping resource reconciliation")
-		} else {
-			resources, err := mutators.ToUnstructured(ctx, aroCluster.Spec.Resources)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to convert resources to unstructured: %w", err)
-			}
-			resourceReconciler := r.newResourceReconciler(aroCluster, resources)
-			err = resourceReconciler.Reconcile(ctx)
-			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to reconcile resources: %w", err)
-			}
-
-			// Update infrastructure ready condition based on resource status
-			totalResources := len(aroCluster.Status.Resources)
-			readyResources := 0
-			var notReadyResources []string
-			for _, status := range aroCluster.Status.Resources {
-				if status.Ready {
-					readyResources++
-				} else {
-					notReadyResources = append(notReadyResources, fmt.Sprintf("%s/%s", status.Resource.Kind, status.Resource.Name))
-				}
-			}
-
-			if readyResources == totalResources && totalResources > 0 {
-				conditions.Set(aroCluster, metav1.Condition{
-					Type:    infra.ResourcesReadyCondition,
-					Status:  metav1.ConditionTrue,
-					Reason:  "InfrastructureReady",
-					Message: fmt.Sprintf("All %d infrastructure resources are ready", totalResources),
-				})
-				log.V(4).Info("all resources are ready", "total", totalResources)
-			} else {
-				conditions.Set(aroCluster, metav1.Condition{
-					Type:    infra.ResourcesReadyCondition,
-					Status:  metav1.ConditionFalse,
-					Reason:  "ProvisioningInfrastructure",
-					Message: fmt.Sprintf("Waiting for infrastructure resources: %d/%d ready", readyResources, totalResources),
-				})
-				log.V(4).Info("waiting for resources to be ready", "ready", readyResources, "total", totalResources, "notReady", notReadyResources)
-				return ctrl.Result{}, nil
-			}
-		}
-	}
-
-	aroControlPlane := &cplane.AROControlPlane{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: cluster.Namespace,
-			Name:      controlPlaneRef.Name,
-		},
-	}
-	err := r.Get(ctx, client.ObjectKeyFromObject(aroControlPlane), aroControlPlane)
-	if client.IgnoreNotFound(err) != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to get AROControlPlane %s/%s: %w", aroControlPlane.Namespace, aroControlPlane.Name, err)
-	}
-
-	endpoint, err := r.getControlPlaneEndpoint(aroControlPlane.Status.APIURL)
+	resources, err := r.validatedResources(ctx, aroCluster)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to get enpoint for url %s from AROControlPlane %s/%s: %w", aroControlPlane.Status.APIURL, aroControlPlane.Namespace, aroControlPlane.Name, err)
+		return ctrl.Result{}, err
 	}
 
-	// For ARO HCP, infrastructure is provisioned when ResourcesReady is true
-	// The control plane is externally managed and comes up separately
-	resourcesReady := false
-	for _, condition := range aroCluster.Status.Conditions {
-		if condition.Type == infra.ResourcesReadyCondition && condition.Status == metav1.ConditionTrue {
-			resourcesReady = true
-			break
-		}
+	// The desired set is reconciled against the recorded ownership even when spec.resources is empty, so removing
+	// the last entry still deletes the previously owned resource. Applying unchanged resources is a no-op for the
+	// API server, and reconciling on every event keeps the dynamic watches installed after a manager restart and
+	// removes ASO's skip reconcile policy after the AROCluster is unpaused.
+	err = r.newResourceReconciler(aroCluster, resources).Reconcile(ctx)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to reconcile resources: %w", err)
+	}
+	resourcesReady := setResourcesReadyCondition(aroCluster)
+
+	controlPlaneReady, waitingReason, waitingMessage, err := r.observeControlPlane(ctx, aroCluster, cluster.Namespace, controlPlaneRef.Name)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
 
-	// Set the values from the managed control plane
-	aroCluster.Spec.ControlPlaneEndpoint = endpoint
+	switch {
+	case !resourcesReady:
+		setNotReady(aroCluster, aroClusterResourcesNotReadyReason, "Waiting for the infrastructure resources to become ready")
+	case aroCluster.Spec.ControlPlaneEndpoint.IsZero():
+		setNotReady(aroCluster, aroClusterWaitingForEndpointReason, "Waiting for the AROControlPlane to report its API server URL")
+	case !controlPlaneReady:
+		setNotReady(aroCluster, waitingReason, waitingMessage)
+	default:
+		aroCluster.Status.Ready = true
+		conditions.Set(aroCluster, metav1.Condition{
+			Type:   clusterv1.ReadyCondition,
+			Status: metav1.ConditionTrue,
+			Reason: aroClusterReadyReason,
+		})
+	}
 
-	// AROCluster.Status.Ready depends on AROControlPlane.Status.Ready
-	// AROControlPlane already checks BOTH HcpClusterReady + kubeconfig, so we just use its Ready status
-	aroCluster.Status.Ready = aroControlPlane.Status.Ready && !aroCluster.Spec.ControlPlaneEndpoint.IsZero()
-
-	// Initialization.Provisioned follows Status.Ready to create proper dependency chain:
-	// ResourcesReady → AROControlPlane.Ready → AROCluster.Ready → Initialization.Provisioned
-	// This ensures CAPI's InfrastructureProvisioned only becomes true when everything is actually ready
-	if resourcesReady && aroCluster.Status.Ready {
-		aroCluster.Status.Initialization = &infra.AROClusterInitializationStatus{Provisioned: true}
-		log.V(4).Info("Infrastructure marked as provisioned (resources and control plane ready)")
-	} else if aroCluster.Status.Initialization == nil {
-		aroCluster.Status.Initialization = &infra.AROClusterInitializationStatus{Provisioned: false}
-	} else if !aroCluster.Status.Ready {
-		// If control plane not ready, ensure provisioned stays false
-		aroCluster.Status.Initialization.Provisioned = false
+	if aroCluster.Status.Initialization == nil {
+		aroCluster.Status.Initialization = &infra.AROClusterInitializationStatus{Provisioned: ptr.To(false)}
 	}
 	if aroCluster.Status.Ready {
-		conditions.Set(aroCluster, metav1.Condition{
-			Type:   string(infrav1.NetworkInfrastructureReadyCondition),
-			Status: metav1.ConditionTrue,
-			Reason: scope.ProvisioningStateSucceeded,
-		})
-	} else {
-		if !aroCluster.Spec.ControlPlaneEndpoint.IsZero() {
-			conditions.Set(aroCluster, metav1.Condition{
-				Type:    string(infrav1.NetworkInfrastructureReadyCondition),
-				Status:  metav1.ConditionFalse,
-				Reason:  "ExternallyManagedControlPlane",
-				Message: "Waiting for the Control Plane port",
-			})
-		} else {
-			conditions.Set(aroCluster, metav1.Condition{
-				Type:    string(infrav1.NetworkInfrastructureReadyCondition),
-				Status:  metav1.ConditionFalse,
-				Reason:  "ExternallyManagedControlPlane",
-				Message: "Waiting for the Control Plane to get ready",
-			})
+		aroCluster.Status.Initialization.Provisioned = ptr.To(true)
+	}
+
+	log.V(4).Info("reconciled AROCluster", "ready", aroCluster.Status.Ready)
+	return ctrl.Result{}, nil
+}
+
+// observeControlPlane reads the AROControlPlane, copies a valid API URL into the AROCluster's control plane
+// endpoint, and reports whether the control plane is ready. When it is not, it also returns the reason and message
+// for the AROCluster's Ready condition. An existing endpoint is never cleared.
+func (r *AROClusterReconciler) observeControlPlane(ctx context.Context, aroCluster *infra.AROCluster, namespace, name string) (bool, string, string, error) {
+	aroControlPlane := &cplane.AROControlPlane{}
+	err := r.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, aroControlPlane)
+	if apierrors.IsNotFound(err) {
+		return false, aroClusterWaitingForControlPlaneReason, fmt.Sprintf("AROControlPlane %s/%s was not found", namespace, name), nil
+	}
+	if err != nil {
+		return false, "", "", fmt.Errorf("failed to get AROControlPlane %s/%s: %w", namespace, name, err)
+	}
+
+	if aroControlPlane.Status.APIURL != "" {
+		endpoint, err := controlPlaneEndpoint(aroControlPlane.Status.APIURL)
+		if err != nil {
+			return false, "", "", fmt.Errorf("failed to get endpoint for URL %q from AROControlPlane %s/%s: %w", aroControlPlane.Status.APIURL, namespace, name, err)
+		}
+		aroCluster.Spec.ControlPlaneEndpoint = endpoint
+	}
+
+	switch {
+	case !aroControlPlane.DeletionTimestamp.IsZero():
+		return false, aroClusterWaitingForControlPlaneReason, fmt.Sprintf("AROControlPlane %s/%s is being deleted", namespace, name), nil
+	case aroControlPlane.Status.APIURL == "":
+		return false, aroClusterWaitingForEndpointReason, fmt.Sprintf("AROControlPlane %s/%s has no API server URL", namespace, name), nil
+	case !aroControlPlane.Status.Ready:
+		return false, aroClusterWaitingForControlPlaneReason, fmt.Sprintf("Waiting for AROControlPlane %s/%s to become ready", namespace, name), nil
+	}
+	return true, "", "", nil
+}
+
+func setNotReady(aroCluster *infra.AROCluster, reason, message string) {
+	aroCluster.Status.Ready = false
+	conditions.Set(aroCluster, metav1.Condition{
+		Type:    clusterv1.ReadyCondition,
+		Status:  metav1.ConditionFalse,
+		Reason:  reason,
+		Message: message,
+	})
+}
+
+// setResourcesReadyCondition sets the ResourcesReady condition from the resource statuses recorded by the resource
+// reconciler and reports whether all resources are ready. No desired and no remaining resources counts as ready.
+func setResourcesReadyCondition(aroCluster *infra.AROCluster) bool {
+	total := len(aroCluster.Status.Resources)
+	var notReady []string
+	for _, status := range aroCluster.Status.Resources {
+		if !status.Ready {
+			notReady = append(notReady, fmt.Sprintf("%s/%s", status.Resource.Kind, status.Resource.Name))
 		}
 	}
 
-	log.Info("Successfully reconciled AROCluster", "Ready", aroCluster.Status.Ready)
+	switch {
+	case total == 0:
+		conditions.Set(aroCluster, metav1.Condition{
+			Type:    infra.ResourcesReadyCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  aroClusterResourcesReadyReason,
+			Message: aroClusterResourcesReadyMessageNoneSpec,
+		})
+		return true
+	case len(notReady) == 0:
+		conditions.Set(aroCluster, metav1.Condition{
+			Type:    infra.ResourcesReadyCondition,
+			Status:  metav1.ConditionTrue,
+			Reason:  aroClusterResourcesReadyReason,
+			Message: fmt.Sprintf("All %d infrastructure resources are ready", total),
+		})
+		return true
+	default:
+		conditions.Set(aroCluster, metav1.Condition{
+			Type:    infra.ResourcesReadyCondition,
+			Status:  metav1.ConditionFalse,
+			Reason:  aroClusterResourcesProvisioningReason,
+			Message: fmt.Sprintf("Waiting for infrastructure resources: %d/%d ready, not ready: %s", total-len(notReady), total, strings.Join(notReady, ", ")),
+		})
+		return false
+	}
+}
 
-	return ctrl.Result{}, nil
+// validatedResources converts spec.resources and enforces their contract before any of them is written: each entry
+// must be one of the supported ASO kinds and, if it sets a namespace, use the AROCluster's namespace. A violation
+// is reported in the Ready condition and returned as a terminal error, as it requires a spec change.
+func (r *AROClusterReconciler) validatedResources(ctx context.Context, aroCluster *infra.AROCluster) ([]*unstructured.Unstructured, error) {
+	resources, err := mutators.ToUnstructured(ctx, aroCluster.Spec.Resources)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert resources to unstructured: %w", err)
+	}
+
+	var errs []error
+	for i, resource := range resources {
+		gk := resource.GroupVersionKind().GroupKind()
+		if !isSupportedAROClusterResource(gk) {
+			errs = append(errs, fmt.Errorf("%w: spec.resources[%d] is a %s, supported kinds are %s", errUnsupportedResource, i, gk, supportedAROClusterResourceKinds()))
+			continue
+		}
+		if ns := resource.GetNamespace(); ns != "" && ns != aroCluster.Namespace {
+			errs = append(errs, fmt.Errorf("%w: spec.resources[%d] %s %s must be in namespace %q, not %q", errUnsupportedResource, i, gk, resource.GetName(), aroCluster.Namespace, ns))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		setNotReady(aroCluster, aroClusterInvalidResourcesReason, err.Error())
+		return nil, reconcile.TerminalError(err)
+	}
+	return resources, nil
+}
+
+func isSupportedAROClusterResource(gk schema.GroupKind) bool {
+	for _, supported := range aroClusterResourceKinds {
+		if gk == supported {
+			return true
+		}
+	}
+	return false
+}
+
+func supportedAROClusterResourceKinds() string {
+	kinds := make([]string, 0, len(aroClusterResourceKinds))
+	for _, gk := range aroClusterResourceKinds {
+		kinds = append(kinds, gk.String())
+	}
+	return strings.Join(kinds, ", ")
 }
 
 func (r *AROClusterReconciler) reconcilePaused(ctx context.Context, aroCluster *infra.AROCluster) (ctrl.Result, error) {
@@ -399,17 +503,13 @@ func (r *AROClusterReconciler) reconcilePaused(ctx context.Context, aroCluster *
 	defer done()
 	log.V(4).Info("reconciling pause")
 
-	// Pause ASO resources if specified
-	if len(aroCluster.Spec.Resources) > 0 {
-		resources, err := mutators.ToUnstructured(ctx, aroCluster.Spec.Resources)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to convert resources to unstructured: %w", err)
-		}
-		resourceReconciler := r.newResourceReconciler(aroCluster, resources)
-		err = resourceReconciler.Pause(ctx)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to pause resources: %w", err)
-		}
+	resources, err := r.validatedResources(ctx, aroCluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	err = r.newResourceReconciler(aroCluster, resources).Pause(ctx)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to pause resources: %w", err)
 	}
 
 	controllers.RemoveBlockMoveAnnotation(aroCluster)
@@ -424,43 +524,54 @@ func (r *AROClusterReconciler) reconcileDelete(ctx context.Context, aroCluster *
 	defer done()
 	log.V(4).Info("reconciling delete")
 
-	// Delete ASO resources if specified
-	if len(aroCluster.Spec.Resources) > 0 {
-		resourceReconciler := r.newResourceReconciler(aroCluster, nil)
-		err := resourceReconciler.Delete(ctx)
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to delete resources: %w", err)
-		}
+	// The resource reconciler discovers the owned resources through the recorded kinds, so it runs even when
+	// spec.resources is empty: clearing the spec must not let the finalizer go before the owned resources are gone.
+	err := r.newResourceReconciler(aroCluster, nil).Delete(ctx)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to delete resources: %w", err)
+	}
 
-		// Wait for all resources to be deleted before removing finalizer
-		if len(aroCluster.Status.Resources) > 0 {
-			log.Info("waiting for resources to be deleted", "remainingResources", len(aroCluster.Status.Resources))
-			return ctrl.Result{RequeueAfter: 15 * time.Second}, nil
-		}
+	if len(aroCluster.Status.Resources) > 0 {
+		log.V(4).Info("waiting for resources to be deleted", "remainingResources", len(aroCluster.Status.Resources))
+		return ctrl.Result{RequeueAfter: aroClusterDeleteRequeueAfter}, nil
 	}
 
 	controllerutil.RemoveFinalizer(aroCluster, infra.AROClusterFinalizer)
 	return ctrl.Result{}, nil
 }
 
-func (r *AROClusterReconciler) getControlPlaneEndpoint(apiURL string) (clusterv1.APIEndpoint, error) {
-	if apiURL == "" {
-		return clusterv1.APIEndpoint{}, nil
-	}
+// controlPlaneEndpoint parses an API server URL into an endpoint. The port defaults to 443 for https and 80 for
+// http, and an explicit port must be in 1..65535.
+func controlPlaneEndpoint(apiURL string) (clusterv1.APIEndpoint, error) {
 	u, err := url.ParseRequestURI(apiURL)
 	if err != nil {
 		return clusterv1.APIEndpoint{}, err
 	}
-	port, err := strconv.Atoi(u.Port())
-	if err != nil {
-		return clusterv1.APIEndpoint{}, err
+	host := u.Hostname()
+	if host == "" {
+		return clusterv1.APIEndpoint{}, fmt.Errorf("URL %q has no host", apiURL)
 	}
-	if port < 0 || port > 65535 {
-		return clusterv1.APIEndpoint{}, fmt.Errorf("invalid port number: %d", port)
+
+	var port int32
+	switch u.Scheme {
+	case "https":
+		port = 443
+	case "http":
+		port = 80
+	default:
+		return clusterv1.APIEndpoint{}, fmt.Errorf("URL %q has an unsupported scheme %q", apiURL, u.Scheme)
 	}
-	host := strings.Split(u.Host, ":")[0]
+	if p := u.Port(); p != "" {
+		// Parsing with a 16-bit size bounds the port to 0..65535, so the conversion to int32 can't overflow.
+		parsed, err := strconv.ParseUint(p, 10, 16)
+		if err != nil || parsed == 0 {
+			return clusterv1.APIEndpoint{}, fmt.Errorf("URL %q has an invalid port %q", apiURL, p)
+		}
+		port = int32(parsed)
+	}
+
 	return clusterv1.APIEndpoint{
 		Host: host,
-		Port: int32(port), //nolint:gosec // port range validated above
+		Port: port,
 	}, nil
 }
