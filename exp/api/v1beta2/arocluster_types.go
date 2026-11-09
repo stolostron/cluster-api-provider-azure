@@ -19,7 +19,7 @@ package v1beta2
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2" //nolint:depguard // ARO's API uses the current CAPI endpoint and failure domain types.
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 )
@@ -43,7 +43,7 @@ type AROClusterStatus struct {
 	// +optional
 	Ready bool `json:"ready,omitempty"`
 
-	// FailureDomains specifies a list fo available availability zones that can be used
+	// FailureDomains specifies the availability zones that can be used.
 	// +optional
 	FailureDomains []clusterv1.FailureDomain `json:"failureDomains,omitempty"`
 
