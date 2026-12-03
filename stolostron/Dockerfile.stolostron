@@ -25,6 +25,6 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=linux GOARCH=${ARCH} go build -ldflags "-extldflags '-static'" -o ./manager .
 
 # Copy the aso-controller into a thin image
-FROM registry.access.redhat.com/ubi9/ubi:9.6-1754380668
+FROM registry.access.redhat.com/ubi9/ubi:9.6-1754380668@sha256:836460d59c1fd64297328bae646cd7f56dcebc039fdbb8d14112597895f08d07
 COPY --from=builder /opt/app-root/src/manager /manager
 ENTRYPOINT ["/manager"]
