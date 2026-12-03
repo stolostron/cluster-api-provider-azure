@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi8/go-toolset:1.25.3-1766363546 AS toolchain
+FROM registry.access.redhat.com/ubi8/go-toolset:1.25.3-1766363546@sha256:1e154e39459b2513a9b07784f10e4dd54076271f8b0f45ff9cb1d9c4cf834791 AS toolchain
 
 # Run this with docker build --build_arg $(go env GOPROXY) to override the goproxy
 ARG goproxy=https://proxy.golang.org
@@ -26,5 +26,6 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 # Copy the aso-controller into a thin image
 FROM registry.access.redhat.com/ubi9/ubi:9.9-1796198050@sha256:7e9e550cff08de263c70e4808b5d93d3cc9efd371e23e5ef2700919896696609
+
 COPY --from=builder /opt/app-root/src/manager /manager
 ENTRYPOINT ["/manager"]
