@@ -4,7 +4,7 @@ go 1.26.0
 
 toolchain go1.26.12
 
-require sigs.k8s.io/cluster-api/hack/tools v0.0.0-20261006144037-825a79dc92dd
+require sigs.k8s.io/cluster-api/hack/tools v0.0.0-20261204192711-1309d8653fe0
 
 require (
 	github.com/fxamacker/cbor/v2 v2.9.4 // indirect
