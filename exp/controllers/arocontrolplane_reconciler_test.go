@@ -224,7 +224,6 @@ func TestNewAROControlPlaneService(t *testing.T) {
 	g.Expect(service.scope).To(Equal(aroScope))
 	g.Expect(service.kubeclient).NotTo(BeNil())
 	g.Expect(service.newResourceReconciler).NotTo(BeNil())
-	g.Expect(service.keyVaultSvc).NotTo(BeNil())
 	g.Expect(service.skuCache).NotTo(BeNil())
 	g.Expect(service.Reconcile).NotTo(BeNil())
 	g.Expect(service.Pause).NotTo(BeNil())
@@ -247,14 +246,10 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 				t.Helper()
 				aroScope, _ := createTestScope(t, ptr.To(TestKubeconfigWithValidCA))
 
-				// Create mock keyVault service that succeeds
-				mockKeyVaultSvc := &mockServiceReconciler{}
-
 				// Create a service with Resources mode
 				service := &aroControlPlaneService{
-					scope:       aroScope,
-					kubeclient:  aroScope.GetClient(),
-					keyVaultSvc: mockKeyVaultSvc,
+					scope:      aroScope,
+					kubeclient: aroScope.GetClient(),
 					newResourceReconciler: func(cp *cplane.AROControlPlane, resources []*unstructured.Unstructured) resourceReconciler {
 						return &mockResourceReconciler{}
 					},
@@ -274,13 +269,9 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 				t.Helper()
 				aroScope, _ := createTestScope(t, ptr.To(TestKubeconfigWithValidCA))
 
-				// Create mock keyVault service that succeeds
-				mockKeyVaultSvc := &mockServiceReconciler{}
-
 				service := &aroControlPlaneService{
-					scope:       aroScope,
-					kubeclient:  aroScope.GetClient(),
-					keyVaultSvc: mockKeyVaultSvc,
+					scope:      aroScope,
+					kubeclient: aroScope.GetClient(),
 					newResourceReconciler: func(cp *cplane.AROControlPlane, resources []*unstructured.Unstructured) resourceReconciler {
 						return &mockResourceReconciler{}
 					},
@@ -310,13 +301,9 @@ func TestAROControlPlaneService_Reconcile(t *testing.T) {
 				t.Helper()
 				aroScope, _ := createTestScope(t, nil)
 
-				// Create mock keyVault service that succeeds
-				mockKeyVaultSvc := &mockServiceReconciler{}
-
 				service := &aroControlPlaneService{
-					scope:       aroScope,
-					kubeclient:  aroScope.GetClient(),
-					keyVaultSvc: mockKeyVaultSvc,
+					scope:      aroScope,
+					kubeclient: aroScope.GetClient(),
 					newResourceReconciler: func(cp *cplane.AROControlPlane, resources []*unstructured.Unstructured) resourceReconciler {
 						return &mockResourceReconciler{reconcileErr: errors.New("resource reconcile error")}
 					},
@@ -605,36 +592,4 @@ func (m *mockResourceReconciler) Delete(ctx context.Context) error {
 		return m.deleteErr
 	}
 	return nil
-}
-
-// mockServiceReconciler is a mock implementation of azure.ServiceReconciler for testing.
-type mockServiceReconciler struct {
-	reconcileErr error
-	pauseErr     error
-	deleteErr    error
-}
-
-func (m *mockServiceReconciler) Reconcile(ctx context.Context) error {
-	if m.reconcileErr != nil {
-		return m.reconcileErr
-	}
-	return nil
-}
-
-func (m *mockServiceReconciler) Pause(ctx context.Context) error {
-	if m.pauseErr != nil {
-		return m.pauseErr
-	}
-	return nil
-}
-
-func (m *mockServiceReconciler) Delete(ctx context.Context) error {
-	if m.deleteErr != nil {
-		return m.deleteErr
-	}
-	return nil
-}
-
-func (m *mockServiceReconciler) Name() string {
-	return "mockServiceReconciler"
 }

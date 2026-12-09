@@ -185,11 +185,6 @@ func setAROClusterCredentials(ctx context.Context, cluster *clusterv1beta1.Clust
 	return unstructured.SetNestedMap(aroCluster.UnstructuredContent(), secrets, "spec", "operatorSpec", "secrets")
 }
 
-// VaultInfoProvider provides vault encryption key information.
-type VaultInfoProvider interface {
-	GetVaultInfo() (vaultName, keyName, keyVersion *string)
-}
-
 // SetHcpOpenShiftClusterDefaults sets defaults for HcpOpenShiftCluster resources.
 // This mutator automatically sets owner references for HcpOpenShiftClustersExternalAuth resources.
 func SetHcpOpenShiftClusterDefaults(_ client.Client, _ *controlv1.AROControlPlane, cluster *clusterv1.Cluster) ResourcesMutator {
@@ -230,98 +225,6 @@ func SetHcpOpenShiftClusterDefaults(_ client.Client, _ *controlv1.AROControlPlan
 		}
 
 		return nil
-	}
-}
-
-// SetHcpOpenShiftClusterEncryptionKey sets the ETCD encryption key version if KMS encryption is configured.
-// This mutator should run after the KeyVault service has created the encryption key.
-func SetHcpOpenShiftClusterEncryptionKey(vaultInfoProvider VaultInfoProvider) ResourcesMutator {
-	return func(ctx context.Context, us []*unstructured.Unstructured) error {
-		_, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetHcpOpenShiftClusterEncryptionKey")
-		defer done()
-
-		// Find the HcpOpenShiftCluster
-		var hcpCluster *unstructured.Unstructured
-		var hcpClusterPath string
-		for i, u := range us {
-			if u.GroupVersionKind().Group == asoredhatopenshiftv2026.GroupVersion.Group &&
-				u.GroupVersionKind().Kind == scope.HcpClusterKindName {
-				hcpCluster = u
-				hcpClusterPath = fmt.Sprintf("spec.resources[%d]", i)
-				break
-			}
-		}
-		if hcpCluster == nil {
-			// No HcpOpenShiftCluster found, nothing to do
-			return nil
-		}
-
-		// Check if ETCD encryption with KMS is configured
-		etcdPath := []string{"spec", fieldProperties, "etcd", "dataEncryption"}
-		etcdEncryption, hasEtcdEncryption, err := unstructured.NestedMap(hcpCluster.UnstructuredContent(), etcdPath...)
-		if err != nil {
-			return err
-		}
-
-		if !hasEtcdEncryption {
-			// No ETCD encryption configured, nothing to do
-			return nil
-		}
-
-		// Check if KMS is configured
-		kmPath := []string{"customerManaged", "kms"}
-		_, hasKMS, err := unstructured.NestedFieldNoCopy(etcdEncryption, kmPath...)
-		if err != nil {
-			return err
-		}
-
-		if !hasKMS {
-			// KMS not configured, nothing to do
-			return nil
-		}
-
-		// Get vault info from provider
-		vaultName, keyName, keyVersion := vaultInfoProvider.GetVaultInfo()
-		if vaultName == nil || keyName == nil || keyVersion == nil {
-			log.V(2).Info("vault info not available yet, skipping encryption key version injection")
-			// Vault info not available yet - key creation might still be in progress
-			// Return nil to allow reconciliation to continue and retry later
-			return nil
-		}
-
-		// Check if activeKey.version is already set
-		activeKeyVersionPath := []string{"spec", fieldProperties, "etcd", "dataEncryption", "customerManaged", "kms", "activeKey", "version"}
-		existingVersion, versionExists, err := unstructured.NestedString(hcpCluster.UnstructuredContent(), activeKeyVersionPath...)
-		if err != nil {
-			return err
-		}
-
-		// If version is already set and matches, nothing to do
-		if versionExists && existingVersion == *keyVersion {
-			return nil
-		}
-
-		// If version is set but doesn't match, this is a conflict
-		if versionExists && existingVersion != *keyVersion {
-			setVersion := mutation{
-				location: hcpClusterPath + "." + strings.Join(activeKeyVersionPath, "."),
-				val:      *keyVersion,
-				reason:   fmt.Sprintf("because KeyVault encryption key version was created/updated to %s", *keyVersion),
-			}
-			return Incompatible{
-				mutation: setVersion,
-				userVal:  existingVersion,
-			}
-		}
-
-		// Set the encryption key version
-		setVersion := mutation{
-			location: hcpClusterPath + "." + strings.Join(activeKeyVersionPath, "."),
-			val:      *keyVersion,
-			reason:   fmt.Sprintf("because KeyVault encryption key was created with version %s", *keyVersion),
-		}
-		logMutation(log, setVersion)
-		return unstructured.SetNestedField(hcpCluster.UnstructuredContent(), *keyVersion, activeKeyVersionPath...)
 	}
 }
 
