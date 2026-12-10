@@ -18,6 +18,7 @@ limitations under the License.
 package v1beta2
 
 import (
+	"fmt"
 	"testing"
 
 	. "github.com/onsi/gomega"
@@ -93,6 +94,68 @@ func TestAROControlPlaneWebhook_ValidateCreate_ResourcesRequired(t *testing.T) {
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
 			}
+		})
+	}
+}
+
+func TestAROControlPlaneWebhook_ValidateCreate_EncryptionKeyVersion(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = AddToScheme(scheme)
+	_ = infrav1.AddToScheme(scheme)
+
+	testCases := []struct {
+		name          string
+		activeKey     string
+		expectError   bool
+		errorContains string
+	}{
+		{
+			name:      "literal version is accepted",
+			activeKey: `{"name":"etcd-key","version":"key-version"}`,
+		},
+		{
+			name:      "ConfigMap version reference is accepted",
+			activeKey: `{"nameFromConfig":{"name":"etcd-key","key":"name"},"versionFromConfig":{"name":"etcd-key","key":"version"}}`,
+		},
+		{
+			name:          "missing version is rejected",
+			activeKey:     `{"name":"etcd-key"}`,
+			expectError:   true,
+			errorContains: "activeKey.version or a valid activeKey.versionFromConfig reference is required",
+		},
+		{
+			name:          "incomplete ConfigMap version reference is rejected",
+			activeKey:     `{"versionFromConfig":{"name":"etcd-key"}}`,
+			expectError:   true,
+			errorContains: "activeKey.version or a valid activeKey.versionFromConfig reference is required",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+			webhook := &aroControlPlaneWebhook{Client: fakeClient}
+			controlPlane := &AROControlPlane{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-cp", Namespace: "default"},
+				Spec: AROControlPlaneSpec{
+					Resources: []runtime.RawExtension{{Raw: []byte(fmt.Sprintf(`{
+						"apiVersion": "redhatopenshift.azure.com/v20260901preview",
+						"kind": "HcpOpenShiftCluster",
+						"metadata": {"name": "test-cluster"},
+						"spec": {"properties": {"etcd": {"dataEncryption": {"customerManaged": {"kms": {"activeKey": %s}}}}}}
+					}`, tc.activeKey))}},
+				},
+			}
+
+			_, err := webhook.ValidateCreate(t.Context(), controlPlane)
+			if tc.expectError {
+				g.Expect(err).To(HaveOccurred())
+				g.Expect(err.Error()).To(ContainSubstring(tc.errorContains))
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
 		})
 	}
 }

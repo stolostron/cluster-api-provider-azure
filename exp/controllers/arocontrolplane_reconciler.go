@@ -30,7 +30,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/clientcmd"
-	"k8s.io/utils/ptr"
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -41,7 +40,6 @@ import (
 	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
 	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
-	"sigs.k8s.io/cluster-api-provider-azure/azure/services/keyvaults"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/services/resourceskus"
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
@@ -75,7 +73,6 @@ type resourceReconciler interface {
 // aroControlPlaneService is the reconciler called by the AROControlPlane controller.
 type aroControlPlaneService struct {
 	scope                 *scope.AROControlPlaneScope
-	keyVaultSvc           azure.ServiceReconciler
 	skuCache              *resourceskus.Cache
 	Reconcile             func(context.Context) error
 	Pause                 func(context.Context) error
@@ -95,15 +92,10 @@ func newAROControlPlaneService(scope *scope.AROControlPlaneScope) (*aroControlPl
 	if err != nil {
 		return nil, errors.Wrap(err, "failed creating a NewCache")
 	}
-	keyVaultSvc, err := keyvaults.New(scope)
-	if err != nil {
-		return nil, err
-	}
 	acs := &aroControlPlaneService{
-		kubeclient:  scope.Client,
-		scope:       scope,
-		keyVaultSvc: keyVaultSvc,
-		skuCache:    skuCache,
+		kubeclient: scope.Client,
+		scope:      scope,
+		skuCache:   skuCache,
 		newResourceReconciler: func(controlPlane *cplane.AROControlPlane, resources []*unstructured.Unstructured) resourceReconciler {
 			return &aroResourceReconciler{
 				Client:    scope.Client,
@@ -293,151 +285,18 @@ func (s *aroControlPlaneService) reconcileResources(ctx context.Context) error {
 	}
 	log.Info("AROCluster infrastructure is ready, proceeding with HcpOpenShiftCluster creation")
 
-	// Check if HcpOpenShiftCluster has ETCD encryption configured
-	var hcpClusterWithEncryption *unstructured.Unstructured
-	for _, resource := range s.scope.ControlPlane.Spec.Resources {
-		// Convert RawExtension to Unstructured
-		u := &unstructured.Unstructured{}
-		if err := u.UnmarshalJSON(resource.Raw); err != nil {
-			log.V(4).Info("Failed to unmarshal resource, skipping encryption check", "error", err)
-			continue
-		}
-
-		if u.GroupVersionKind().Group == asoredhatopenshiftv1hub.GroupVersion.Group &&
-			u.GroupVersionKind().Kind == scope.HcpClusterKindName {
-			// Check if etcd.dataEncryption.customerManaged.kms is configured
-			etcdPath := []string{"spec", "properties", "etcd", "dataEncryption", "customerManaged", "kms"}
-			if _, hasKMS, _ := unstructured.NestedFieldNoCopy(u.UnstructuredContent(), etcdPath...); hasKMS {
-				hcpClusterWithEncryption = u
-				log.V(4).Info("HcpOpenShiftCluster has ETCD encryption with KMS configured")
-				break
-			}
-		}
-	}
-
-	// Handle encryption key management based on authentication mode
-	// Two modes:
-	// 1. identityRef is nil: ASO credential-based mode (customer manages vault/key manually)
-	// 2. identityRef is set: CAPZ manages KeyVault operations (auto-create/propagate key)
-	if s.scope.ControlPlane.Spec.IdentityRef == nil {
-		// ASO credential-based mode: identityRef is not set
-		// CAPZ cannot auto-create or propagate encryption keys without Azure credentials
-		// Customer must manually create the vault and key via ASO and specify activeKey.version
-		if hcpClusterWithEncryption != nil {
-			log.V(2).Info("identityRef not set, validating that encryption key version is manually specified")
-
-			kmsPath := []string{"spec", "properties", "etcd", "dataEncryption", "customerManaged", "kms"}
-			kms, found, err := unstructured.NestedMap(hcpClusterWithEncryption.UnstructuredContent(), kmsPath...)
-			if err != nil {
-				return errors.Wrap(err, "failed to get KMS configuration from HcpOpenShiftCluster")
-			}
-			if !found {
-				return errors.New("KMS configuration not found in HcpOpenShiftCluster")
-			}
-
-			// Validate activeKey.version is specified (required for ASO credential-based mode)
-			activeKey, hasActiveKey := kms["activeKey"].(map[string]interface{})
-			if !hasActiveKey {
-				log.Error(nil, "ETCD encryption is configured but activeKey is missing - cannot proceed without identityRef",
-					"hcpCluster", hcpClusterWithEncryption.GetName())
-				conditions.Set(s.scope.ControlPlane, metav1.Condition{
-					Type:    cplane.EncryptionKeyReadyCondition,
-					Status:  metav1.ConditionFalse,
-					Reason:  "ActiveKeyMissing",
-					Message: "identityRef is not set and activeKey is not specified in HcpOpenShiftCluster - CAPZ cannot auto-create or propagate the encryption key without Azure credentials. Please manually create the vault and key via ASO and specify activeKey with version in spec.properties.etcd.dataEncryption.customerManaged.kms.activeKey",
-				})
-				return errors.New("activeKey is required when identityRef is not set - CAPZ cannot auto-create or propagate the encryption key without Azure credentials")
-			}
-
-			version, hasVersion := activeKey["version"].(string)
-			if !hasVersion || version == "" {
-				log.Error(nil, "ETCD encryption is configured but activeKey.version is missing - cannot proceed without identityRef",
-					"hcpCluster", hcpClusterWithEncryption.GetName())
-				conditions.Set(s.scope.ControlPlane, metav1.Condition{
-					Type:    cplane.EncryptionKeyReadyCondition,
-					Status:  metav1.ConditionFalse,
-					Reason:  "KeyVersionMissing",
-					Message: "identityRef is not set and version is not specified in HcpOpenShiftCluster activeKey - CAPZ cannot auto-create or propagate the encryption key without Azure credentials. Please manually create the vault and key via ASO and specify the version in spec.properties.etcd.dataEncryption.customerManaged.kms.activeKey.version",
-				})
-				return errors.New("encryption key version is required when identityRef is not set - CAPZ cannot auto-create or propagate the encryption key without Azure credentials")
-			}
-
-			// Validation passed - activeKey.version is specified
-			log.V(2).Info("Encryption key version is specified in HcpOpenShiftCluster", "keyVersion", version)
-			conditions.Set(s.scope.ControlPlane, metav1.Condition{
-				Type:    cplane.EncryptionKeyReadyCondition,
-				Status:  metav1.ConditionUnknown,
-				Reason:  "ManualKeyManagement",
-				Message: "identityRef not set - encryption key must be manually created and specified in HcpOpenShiftCluster",
-			})
-		}
-	} else {
-		// identityRef mode: CAPZ manages KeyVault operations
-		// CAPZ will auto-create encryption key and propagate version to HcpOpenShiftCluster
-		if hcpClusterWithEncryption != nil {
-			keyVaultSvc, err := s.getService("keyvault")
-			if err != nil {
-				return errors.Wrap(err, "failed to get keyvault service")
-			}
-
-			// Set condition before reconciling KeyVault
-			vaultName, keyName, keyVersion := s.scope.GetVaultInfo()
-			if vaultName == nil || keyName == nil {
-				// Vault/key not configured yet
-				conditions.Set(s.scope.ControlPlane, metav1.Condition{
-					Type:    cplane.EncryptionKeyReadyCondition,
-					Status:  metav1.ConditionFalse,
-					Reason:  "WaitingForVault",
-					Message: "Waiting for KeyVault to be created",
-				})
-			} else if keyVersion == nil {
-				// Vault exists but key not created yet
-				conditions.Set(s.scope.ControlPlane, metav1.Condition{
-					Type:    cplane.EncryptionKeyReadyCondition,
-					Status:  metav1.ConditionFalse,
-					Reason:  "CreatingKey",
-					Message: fmt.Sprintf("Creating encryption key '%s' in vault '%s'", ptr.Deref(keyName, ""), ptr.Deref(vaultName, "")),
-				})
-			}
-
-			// Reconcile KeyVault to ensure encryption key exists
-			if err := keyVaultSvc.Reconcile(ctx); err != nil {
-				return errors.Wrap(err, "failed to ensure KeyVault encryption key")
-			}
-
-			// Update condition after KeyVault reconciliation
-			vaultName, keyName, keyVersion = s.scope.GetVaultInfo()
-			if keyVersion != nil {
-				// Key is ready
-				conditions.Set(s.scope.ControlPlane, metav1.Condition{
-					Type:   cplane.EncryptionKeyReadyCondition,
-					Status: metav1.ConditionTrue,
-					Reason: "KeyReady",
-					Message: fmt.Sprintf("Encryption key '%s' version '%s' ready in vault '%s'",
-						ptr.Deref(keyName, ""), ptr.Deref(keyVersion, ""), ptr.Deref(vaultName, "")),
-				})
-			} else {
-				// Key version not available yet - return transient error to requeue
-				// and avoid applying HcpOpenShiftCluster without the required activeKey.version field
-				log.V(2).Info("encryption key version not available yet, deferring HcpOpenShiftCluster apply")
-				return azure.WithTransientError(errors.New("encryption key version not available yet, waiting for KeyVault"), 30*time.Second)
-			}
-		}
-	}
-
-	// Apply mutators to set defaults, owner references, and encryption key version
-	// The encryption key mutator must run after keyvault service to get the actual key version
+	// ASO resolves ConfigMap references on HcpOpenShiftCluster and retries if a referenced key is not
+	// available yet. CAPZ does not need to read the ConfigMap or delay applying the resource.
+	// Apply mutators to set defaults and resource tags.
 	resources, err := mutators.ApplyMutators(
 		ctx,
 		s.scope.ControlPlane.Spec.Resources,
 		mutators.SetHcpOpenShiftClusterDefaults(s.kubeclient, s.scope.ControlPlane, s.scope.Cluster),
-		mutators.SetHcpOpenShiftClusterEncryptionKey(s.scope),
 		mutators.SetResourceTags(s.scope.Cluster.Name, s.scope.ControlPlane.CreationTimestamp.Time),
 	)
 	if err != nil {
 		return errors.Wrap(err, "failed to apply mutators")
 	}
-
 	// Check if ExternalAuth is defined in original resources (before filtering)
 	hasExternalAuthInSpec := false
 	for _, resource := range resources {
@@ -476,7 +335,6 @@ func (s *aroControlPlaneService) reconcileResources(ctx context.Context) error {
 
 	// Set conditions for infrastructure resources based on their ready status
 	s.setInfrastructureConditions(ctx)
-
 	// Find HcpOpenShiftCluster to extract status information
 	// We need to do this BEFORE checking if all resources are ready, because:
 	// 1. HcpOpenShiftClustersExternalAuth requires a ready node pool
@@ -764,13 +622,6 @@ func (s *aroControlPlaneService) deleteResources(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-func (s *aroControlPlaneService) getService(name string) (azure.ServiceReconciler, error) {
-	if name == "keyvault" {
-		return s.keyVaultSvc, nil
-	}
-	return nil, errors.Errorf("service %s not found", name)
 }
 
 // getKubeconfigFromASOSecret reads the kubeconfig from the ASO-created secret.

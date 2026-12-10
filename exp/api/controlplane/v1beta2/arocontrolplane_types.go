@@ -189,9 +189,6 @@ const (
 
 	// ExternalAuthReadyCondition reports on the successful configuration of external authentication providers.
 	ExternalAuthReadyCondition string = "ExternalAuthReady"
-
-	// EncryptionKeyReadyCondition reports on the status of the encryption key for ETCD data encryption.
-	EncryptionKeyReadyCondition string = "EncryptionKeyReady"
 )
 
 // +kubebuilder:object:root=true

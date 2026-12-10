@@ -29,7 +29,7 @@ patches:
         value: --crd-pattern=
       - op: replace # CAPZ lets ASO install and manage its own CRDs; users can extend the set via ADDITIONAL_ASO_CRDS (';'-delimited). The ADDITIONAL_ASO_CRDS default duplicates a base pattern so that, when the variable is unset, the value still parses as a non-empty list of fully-matching patterns (ASO rejects empty/whitespace pattern entries).
         path: /spec/template/spec/containers/0/args/9
-        value: --crd-pattern=containerservice.azure.com/FleetsMember;containerservice.azure.com/MaintenanceConfiguration;containerservice.azure.com/ManagedCluster;containerservice.azure.com/ManagedClustersAgentPool;kubernetesconfiguration.azure.com/Extension;network.azure.com/BastionHost;network.azure.com/NatGateway;network.azure.com/PrivateEndpoint;network.azure.com/PrivateLinkService;network.azure.com/VirtualNetwork;network.azure.com/VirtualNetworksSubnet;resources.azure.com/ResourceGroup;${ADDITIONAL_ASO_CRDS:=resources.azure.com/ResourceGroup}
+        value: --crd-pattern=containerservice.azure.com/FleetsMember;containerservice.azure.com/MaintenanceConfiguration;containerservice.azure.com/ManagedCluster;containerservice.azure.com/ManagedClustersAgentPool;kubernetesconfiguration.azure.com/Extension;keyvault.azure.com/Vault;keyvault.azure.com/VaultKey;network.azure.com/BastionHost;network.azure.com/NatGateway;network.azure.com/PrivateEndpoint;network.azure.com/PrivateLinkService;network.azure.com/VirtualNetwork;network.azure.com/VirtualNetworksSubnet;resources.azure.com/ResourceGroup;${ADDITIONAL_ASO_CRDS:=resources.azure.com/ResourceGroup}
       - op: replace
         path: /spec/template/spec/containers/0/startupProbe
         value:
@@ -80,6 +80,7 @@ patches:
             - roleassignments.authorization.azure.com
             - userassignedidentities.managedidentity.azure.com
             - vaults.keyvault.azure.com
+            - vaultkeys.keyvault.azure.com
             - hcpopenshiftclusters.redhatopenshift.azure.com
             - hcpopenshiftclustersnodepools.redhatopenshift.azure.com
             - hcpopenshiftclustersexternalauths.redhatopenshift.azure.com

@@ -185,7 +185,7 @@ func (m *AROControlPlane) validateResources(_ client.Client) field.ErrorList {
 		}
 
 		// Validate encryption key version when identityRef is not set
-		// For HcpOpenShiftCluster with ETCD encryption configured, the key version must be manually specified
+		// For HcpOpenShiftCluster with ETCD encryption configured, the key version must be specified directly or imported from a ConfigMap.
 		if m.Spec.IdentityRef == nil && strings.Contains(apiVersion, "redhatopenshift.azure.com") && kind == "HcpOpenShiftCluster" {
 			// Check if ETCD encryption with KMS is configured
 			spec, hasSpec := obj["spec"].(map[string]interface{})
@@ -201,8 +201,8 @@ func (m *AROControlPlane) validateResources(_ client.Client) field.ErrorList {
 }
 
 // validateEncryptionKeyVersion validates that encryption key version is specified when required.
-// When identityRef is not set, CAPZ cannot auto-create or propagate the key version,
-// so customers must manually specify it in the HcpOpenShiftCluster spec.
+// When identityRef is not set, CAPZ cannot create the key version. It must be specified
+// directly or imported from a ConfigMap managed by ASO.
 func (m *AROControlPlane) validateEncryptionKeyVersion(spec map[string]interface{}, basePath *field.Path) field.ErrorList {
 	var allErrs field.ErrorList
 
@@ -232,7 +232,7 @@ func (m *AROControlPlane) validateEncryptionKeyVersion(spec map[string]interface
 		return allErrs // No KMS, no encryption configured
 	}
 
-	// KMS encryption is configured, validate that activeKey.version is specified
+	// KMS encryption is configured, validate that the key version is specified directly or imported from a ConfigMap.
 	activeKey, hasActiveKey := kms["activeKey"].(map[string]interface{})
 	if !hasActiveKey {
 		allErrs = append(allErrs, field.Required(
@@ -243,10 +243,21 @@ func (m *AROControlPlane) validateEncryptionKeyVersion(spec map[string]interface
 	}
 
 	version, hasVersion := activeKey["version"].(string)
-	if !hasVersion || version == "" {
+	if hasVersion && strings.TrimSpace(version) != "" {
+		return allErrs
+	}
+
+	versionFromConfig, hasVersionFromConfig := activeKey["versionFromConfig"].(map[string]interface{})
+	configName, hasConfigName := versionFromConfig["name"].(string)
+	configKey, hasConfigKey := versionFromConfig["key"].(string)
+	if hasVersionFromConfig && hasConfigName && strings.TrimSpace(configName) != "" && hasConfigKey && strings.TrimSpace(configKey) != "" {
+		return allErrs
+	}
+
+	if !hasVersion || strings.TrimSpace(version) == "" {
 		allErrs = append(allErrs, field.Required(
-			basePath.Child("spec", "properties", "etcd", "dataEncryption", "customerManaged", "kms", "activeKey", "version"),
-			"activeKey.version is required when identityRef is not set - CAPZ cannot auto-create or propagate the encryption key without Azure credentials",
+			basePath.Child("spec", "properties", "etcd", "dataEncryption", "customerManaged", "kms", "activeKey"),
+			"activeKey.version or a valid activeKey.versionFromConfig reference is required when identityRef is not set",
 		))
 	}
 
