@@ -434,7 +434,7 @@ func TestGetTokenCredential(t *testing.T) {
 			identity: &infrav1.AzureClusterIdentity{
 				Spec: infrav1.AzureClusterIdentitySpec{
 					Type:                                     infrav1.UserAssignedIdentityCredential,
-					UserAssignedIdentityCredentialsPath:      "../../test/setup/credentials.json",
+					UserAssignedIdentityCredentialsPath:      "../../test/setup/credentials.json", // #nosec G101 -- Path to a test fixture, not a credential.
 					UserAssignedIdentityCredentialsCloudType: "public",
 				},
 			},

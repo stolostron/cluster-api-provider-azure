@@ -55,6 +55,14 @@ linters:
       include:
         # Hub ASO agent pools should be fully defined to prevent unnecessary updates
         - .*storage\..*AgentPoolProfile$
+    govet:
+      disable:
+        - inline # The analyzer cannot inline generic replacements such as maps.Clone yet.
+    goconst:
+      ignore-tests: true
+      exclude-types:
+        - Call
+        - CompositeLit # Preserve the pre-upgrade scope for API/JSON field literals.
     ginkgolinter:
       forbid-focus-container: true
     gocritic:
@@ -146,7 +154,6 @@ linters:
     custom:
       kubeapilinter:
         type: module
-        path: sigs.k8s.io/kube-api-linter
         description: Kube API Linter validates Kubernetes API types against API conventions
         settings:
           linters:
@@ -335,11 +342,25 @@ linters:
       - linters:
         - staticcheck
         path: .*\.go$
-        text: 'SA1019: "sigs.k8s.io\/cluster-api/api/core/v1beta1" is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
+        text: 'SA1019: "?sigs.k8s.io/cluster-api/api/core/v1beta1"? is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
       - linters:
         - staticcheck
         path: .*\.go$
-        text: 'SA1019: "sigs.k8s.io/cluster-api/util/deprecated/.*" is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
+        text: 'SA1019: "?sigs.k8s.io/cluster-api/util/deprecated/[^ ]*"? is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
+      # Backward-compatibility tests must continue exercising deprecated API fields.
+      - linters:
+          - staticcheck
+        path: (^test/|_test\.go$)
+        text: 'SA1019: \(sigs.k8s.io/cluster-api-provider-azure/(api|exp/api)/v1beta1\.[^)]*\)\.(SubnetName|AcceleratedNetworking|RoleAssignmentName|ResourceID) is deprecated:'
+      # Preserve rate-limited requeues and the existing event pipeline on this release branch.
+      - linters:
+          - staticcheck
+        path: ^(exp/)?controllers/.*\.go$
+        text: 'SA1019: \(sigs.k8s.io/controller-runtime.Result\).Requeue is deprecated:'
+      - linters:
+          - staticcheck
+        path: ^main\.go$
+        text: 'SA1019: \(sigs.k8s.io/controller-runtime.Options\).EventBroadcaster is deprecated:'
       # Ignore CAPZ v1beta1 deprecations (SharedGallery, VMState) still used for backward compatibility.
       - linters:
           - staticcheck

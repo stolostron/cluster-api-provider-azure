@@ -118,7 +118,7 @@ func (amp *AzureMachinePool) Validate(old runtime.Object, client client.Client) 
 
 // ValidateNetwork of an AzureMachinePool.
 func (amp *AzureMachinePool) ValidateNetwork() error {
-	if (amp.Spec.Template.NetworkInterfaces != nil) && len(amp.Spec.Template.NetworkInterfaces) > 0 && amp.Spec.Template.SubnetName != "" {
+	if len(amp.Spec.Template.NetworkInterfaces) > 0 && amp.Spec.Template.SubnetName != "" {
 		return errors.New("cannot set both NetworkInterfaces and machine SubnetName")
 	}
 	return nil

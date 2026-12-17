@@ -134,9 +134,9 @@ func GetWaitForDeploymentsAvailableInput(ctx context.Context, clusterProxy frame
 func DescribeFailedDeployment(ctx context.Context, input WaitForDeploymentsAvailableInput) string {
 	namespace, name := input.Deployment.GetNamespace(), input.Deployment.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Deployment %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nDeployment:\n%s\n", prettyPrint(input.Deployment)))
+	fmt.Fprintf(&b, "Deployment %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nDeployment:\n%s\n", prettyPrint(input.Deployment))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	return b.String()
 }
@@ -186,9 +186,9 @@ func WaitForJobComplete(ctx context.Context, input WaitForJobCompleteInput, inte
 func DescribeFailedJob(ctx context.Context, input WaitForJobCompleteInput) string {
 	namespace, name := input.Job.GetNamespace(), input.Job.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Job %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nJob:\n%s\n", prettyPrint(input.Job)))
+	fmt.Fprintf(&b, "Job %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nJob:\n%s\n", prettyPrint(input.Job))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	b.WriteString(getJobPodLogs(ctx, input))
 	return b.String()
@@ -207,7 +207,7 @@ func getJobPodLogs(ctx context.Context, input WaitForJobCompleteInput) string {
 	b := strings.Builder{}
 	var lastLog string
 	for podName, log := range logs {
-		b.WriteString(fmt.Sprintf("\nLogs for pod %s:\n", podName))
+		fmt.Fprintf(&b, "\nLogs for pod %s:\n", podName)
 		if logsAreSimilar(lastLog, log) {
 			b.WriteString("(Omitted because of similarity to previous pod's logs.)")
 		} else {
@@ -301,9 +301,9 @@ func WaitForDaemonsets(ctx context.Context, clusterProxy framework.ClusterProxy,
 func DescribeFailedDaemonset(ctx context.Context, input WaitForDaemonsetInput) string {
 	namespace, name := input.DaemonSet.GetNamespace(), input.DaemonSet.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Service %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nService:\n%s\n", prettyPrint(input.DaemonSet)))
+	fmt.Fprintf(&b, "Service %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nService:\n%s\n", prettyPrint(input.DaemonSet))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	return b.String()
 }
@@ -343,9 +343,9 @@ func WaitForServiceAvailable(ctx context.Context, input WaitForServiceAvailableI
 func DescribeFailedService(ctx context.Context, input WaitForServiceAvailableInput) string {
 	namespace, name := input.Service.GetNamespace(), input.Service.GetName()
 	b := strings.Builder{}
-	b.WriteString(fmt.Sprintf("Service %s/%s failed",
-		namespace, name))
-	b.WriteString(fmt.Sprintf("\nService:\n%s\n", prettyPrint(input.Service)))
+	fmt.Fprintf(&b, "Service %s/%s failed",
+		namespace, name)
+	fmt.Fprintf(&b, "\nService:\n%s\n", prettyPrint(input.Service))
 	b.WriteString(describeEvents(ctx, input.Clientset, namespace, name))
 	return b.String()
 }
@@ -571,7 +571,7 @@ func newSSHConfig() (*ssh.ClientConfig, error) {
 	if keyfile == "" {
 		keyfile = ".sshkey"
 	}
-	if _, err := os.Stat(keyfile); os.IsNotExist(err) {
+	if _, err := os.Stat(keyfile); os.IsNotExist(err) { // #nosec G703 -- The test runner selects its SSH key path through the environment.
 		if !filepath.IsAbs(keyfile) {
 			// current working directory may be test/e2e, so look in the project root
 			keyfile = filepath.Join("..", "..", keyfile)
@@ -593,7 +593,7 @@ func newSSHConfig() (*ssh.ClientConfig, error) {
 
 // publicKeyFile parses and returns the public key from the specified private key file.
 func publicKeyFile(file string) (ssh.AuthMethod, error) {
-	buffer, err := os.ReadFile(file)
+	buffer, err := os.ReadFile(file) // #nosec G703 -- The caller supplies the test runner's SSH key path.
 	if err != nil {
 		return nil, err
 	}

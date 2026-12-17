@@ -112,7 +112,7 @@ func TestAzureMachineSpec_SetIdentityDefaults(t *testing.T) {
 
 	SetDefaultAzureMachineSpecIdentity(&deprecatedRoleAssignmentNameTest.machine.Spec, fakeSubscriptionID)
 	g.Expect(deprecatedRoleAssignmentNameTest.machine.Spec.SystemAssignedIdentityRole.Name).To(Equal(existingRoleAssignmentName))
-	g.Expect(deprecatedRoleAssignmentNameTest.machine.Spec.RoleAssignmentName).To(BeEmpty()) //nolint:staticcheck
+	g.Expect(deprecatedRoleAssignmentNameTest.machine.Spec.RoleAssignmentName).To(BeEmpty())
 
 	SetDefaultAzureMachineSpecIdentity(&emptyTest.machine.Spec, fakeSubscriptionID)
 	g.Expect(emptyTest.machine.Spec.SystemAssignedIdentityRole.Name).To(Not(BeEmpty()))
@@ -122,7 +122,7 @@ func TestAzureMachineSpec_SetIdentityDefaults(t *testing.T) {
 	g.Expect(emptyTest.machine.Spec.SystemAssignedIdentityRole.DefinitionID).To(Equal(fmt.Sprintf("/subscriptions/%s/providers/Microsoft.Authorization/roleDefinitions/%s", fakeSubscriptionID, ContributorRoleID)))
 
 	SetDefaultAzureMachineSpecIdentity(&bothDeprecatedRoleAssignmentNameAndSystemAssignedIdentityRoleTest.machine.Spec, fakeSubscriptionID)
-	g.Expect(bothDeprecatedRoleAssignmentNameAndSystemAssignedIdentityRoleTest.machine.Spec.RoleAssignmentName).To(Not(BeEmpty())) //nolint:staticcheck
+	g.Expect(bothDeprecatedRoleAssignmentNameAndSystemAssignedIdentityRoleTest.machine.Spec.RoleAssignmentName).To(Not(BeEmpty()))
 	g.Expect(bothDeprecatedRoleAssignmentNameAndSystemAssignedIdentityRoleTest.machine.Spec.SystemAssignedIdentityRole.Name).To(Not(BeEmpty()))
 }
 
@@ -340,8 +340,14 @@ func TestAzureMachineSpec_SetDataDisksDefaults(t *testing.T) {
 			machine.Spec.DataDisks = tc.disks
 			SetDefaultAzureMachineSpecDataDisks(&machine.Spec)
 			if !reflect.DeepEqual(machine.Spec.DataDisks, tc.output) {
-				expected, _ := json.MarshalIndent(tc.output, "", "\t")
-				actual, _ := json.MarshalIndent(machine.Spec.DataDisks, "", "\t")
+				expected, err := json.MarshalIndent(tc.output, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				actual, err := json.MarshalIndent(machine.Spec.DataDisks, "", "\t")
+				if err != nil {
+					t.Fatal(err)
+				}
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
