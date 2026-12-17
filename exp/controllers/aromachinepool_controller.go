@@ -18,142 +18,127 @@ package controllers
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
-	"github.com/pkg/errors"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/external"
 	"sigs.k8s.io/cluster-api/util"
 	"sigs.k8s.io/cluster-api/util/annotations"
-	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/predicates"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	infrav1 "sigs.k8s.io/cluster-api-provider-azure/api/v1beta1"
-	"sigs.k8s.io/cluster-api-provider-azure/azure"
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
 	"sigs.k8s.io/cluster-api-provider-azure/controllers"
 	cplane "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
 	infrav2exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
-	"sigs.k8s.io/cluster-api-provider-azure/pkg/coalescing"
 	"sigs.k8s.io/cluster-api-provider-azure/util/reconciler"
 	"sigs.k8s.io/cluster-api-provider-azure/util/tele"
 )
 
-var provisioningStateSucceeded = scope.ProvisioningStateSucceeded
+// aroMachinePoolDeleteRequeueAfter is how often the controller checks whether the resources of a deleted
+// AROMachinePool are gone.
+const aroMachinePoolDeleteRequeueAfter = 15 * time.Second
+
+var errMachinePoolWithoutAROControlPlane = errors.New("AROMachinePool cannot be used without AROControlPlane")
 
 // AROMachinePoolReconciler reconciles an AROMachinePool object.
 type AROMachinePoolReconciler struct {
 	client.Client
-	Timeouts                    reconciler.Timeouts
-	WatchFilterValue            string
-	Tracker                     controllers.ClusterTracker
-	createAROMachinePoolService aroMachinePoolServiceCreator
+	Timeouts         reconciler.Timeouts
+	WatchFilterValue string
+	Tracker          controllers.ClusterTracker
+
+	newMachinePoolService func(*scope.AROMachinePoolScope) machinePoolService
 }
 
-type aroMachinePoolServiceCreator func(aroMachinePoolScope *scope.AROMachinePoolScope, cluster *clusterv1.Cluster, tracker controllers.ClusterTracker, apiCallTimeout time.Duration) (*aroMachinePoolService, error)
-
 // NewAROMachinePoolReconciler returns a new AROMachinePoolReconciler instance.
-func NewAROMachinePoolReconciler(client client.Client, _ record.EventRecorder, timeouts reconciler.Timeouts, watchFilterValue string, tracker controllers.ClusterTracker) *AROMachinePoolReconciler {
+func NewAROMachinePoolReconciler(client client.Client, timeouts reconciler.Timeouts, watchFilterValue string, tracker controllers.ClusterTracker) *AROMachinePoolReconciler {
 	ampr := &AROMachinePoolReconciler{
-		Client: client,
-		//Recorder:         recorder,
+		Client:           client,
 		Timeouts:         timeouts,
 		WatchFilterValue: watchFilterValue,
 		Tracker:          tracker,
 	}
-
-	ampr.createAROMachinePoolService = newAROMachinePoolService
-
+	ampr.newMachinePoolService = func(s *scope.AROMachinePoolScope) machinePoolService {
+		return newAROMachinePoolService(s, ampr.Tracker)
+	}
 	return ampr
 }
 
 // SetupWithManager sets up the controller with the Manager.
-func (ampr *AROMachinePoolReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, options controllers.Options) error {
+func (ampr *AROMachinePoolReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager, options controller.Options) error {
 	ctx, log, done := tele.StartSpanWithLogger(ctx,
 		"controllers.AROMachinePoolReconciler.SetupWithManager",
 		tele.KVP("controller", infrav2exp.AROMachinePoolKind),
 	)
 	defer done()
 
-	var r reconcile.Reconciler = ampr
-	if options.Cache != nil {
-		r = coalescing.NewReconciler(ampr, options.Cache, log)
-	}
-
-	aroMachinePool := &infrav2exp.AROMachinePool{}
-	// create mapper to transform incoming AroControlPlanes into AROMachinePool requests
-	aroControlPlaneMapper, err := AROControlPlaneToAROMachinePoolsMapper(ctx, ampr.Client, mgr.GetScheme(), log)
+	// create mapper to transform incoming AROControlPlanes into AROMachinePool requests
+	aroControlPlaneMapper, err := aroControlPlaneToAROMachinePoolsMapper(ctx, ampr.Client, mgr.GetScheme(), log)
 	if err != nil {
-		return errors.Wrap(err, "failed to create AROControlPlane to AROMachinePools mapper")
+		return fmt.Errorf("failed to create AROControlPlane to AROMachinePools mapper: %w", err)
 	}
 
 	aroMachinePoolMapper, err := util.ClusterToTypedObjectsMapper(ampr.Client, &infrav2exp.AROMachinePoolList{}, mgr.GetScheme())
 	if err != nil {
-		return errors.Wrap(err, "failed to create mapper for Cluster to AROMachinePools")
+		return fmt.Errorf("failed to create mapper for Cluster to AROMachinePools: %w", err)
 	}
 
 	c, err := ctrl.NewControllerManagedBy(mgr).
-		WithOptions(options.Options).
-		For(aroMachinePool).
+		WithOptions(options).
+		For(&infrav2exp.AROMachinePool{}).
 		WithEventFilter(predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, ampr.WatchFilterValue)).
-		// watch for changes in CAPI MachinePool resources
+		// The MachinePool sets the owner reference and the replicas.
 		Watches(
 			&clusterv1.MachinePool{},
-			handler.EnqueueRequestsFromMapFunc(AROMachinePoolToInfrastructureMapFunc(infrav2exp.GroupVersion.WithKind("AROMachinePool"), log)),
+			handler.EnqueueRequestsFromMapFunc(MachinePoolToInfrastructureMapFunc(infrav2exp.GroupVersion.WithKind(infrav2exp.AROMachinePoolKind), log)),
 		).
-		// watch for changes in AROControlPlanes
+		// The node pool is created once the HcpOpenShiftCluster of the AROControlPlane is ready.
 		Watches(
 			&cplane.AROControlPlane{},
 			handler.EnqueueRequestsFromMapFunc(aroControlPlaneMapper),
 		).
-		// Add a watch on clusterv1.Cluster object for pause/unpause & ready notifications.
+		// Add a watch on clusterv1.Cluster object for pause/unpause notifications, and for a controlPlaneRef that is
+		// set after the AROControlPlane is ready, which then doesn't change.
 		Watches(
 			&clusterv1.Cluster{},
 			handler.EnqueueRequestsFromMapFunc(aroMachinePoolMapper),
-			builder.WithPredicates(
+			builder.WithPredicates(predicate.Or(
 				predicates.ClusterPausedTransitions(mgr.GetScheme(), log),
-				predicates.ResourceHasFilterLabel(mgr.GetScheme(), log, ampr.WatchFilterValue),
-			),
+				clusterControlPlaneRefChanged(),
+			)),
 		).
-		Build(r)
+		Build(ampr)
 	if err != nil {
 		return err
 	}
 
-	// Create external tracker for dynamic watches on encapsulated ASO resources
+	// Watch the ASO resources dynamically as the resource reconciler applies them.
 	externalTracker := &external.ObjectTracker{
 		Cache:           mgr.GetCache(),
 		Controller:      c,
 		Scheme:          mgr.GetScheme(),
 		PredicateLogger: &log,
 	}
-
-	// Set up the service creator with access to the external tracker via closure
-	ampr.createAROMachinePoolService = func(aroMachinePoolScope *scope.AROMachinePoolScope, cluster *clusterv1.Cluster, tracker controllers.ClusterTracker, apiCallTimeout time.Duration) (*aroMachinePoolService, error) {
-		svc, err := newAROMachinePoolService(aroMachinePoolScope, cluster, tracker, apiCallTimeout)
-		if err != nil {
-			return nil, err
-		}
-		// Override the newResourceReconciler to include the watcher
+	ampr.newMachinePoolService = func(s *scope.AROMachinePoolScope) machinePoolService {
+		svc := newAROMachinePoolService(s, ampr.Tracker)
 		svc.newResourceReconciler = func(machinePool *infrav2exp.AROMachinePool, resources []*unstructured.Unstructured) resourceReconciler {
-			return &aroResourceReconciler{
-				Client:    aroMachinePoolScope.Client,
-				resources: resources,
-				owner:     machinePool,
-				watcher:   externalTracker,
-			}
+			return controllers.NewResourceReconciler(s.Client, resources, machinePool, externalTracker)
 		}
-		return svc, nil
+		return svc
 	}
 
 	return nil
@@ -177,237 +162,176 @@ func (ampr *AROMachinePoolReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	)
 	defer done()
 
-	// Fetch the AROMachinePool instance
 	infraPool := &infrav2exp.AROMachinePool{}
-	err := ampr.Get(ctx, req.NamespacedName, infraPool)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return reconcile.Result{}, nil
-		}
-		return reconcile.Result{}, err
+	if err := ampr.Get(ctx, req.NamespacedName, infraPool); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Fetch the owning MachinePool.
+	// Only a normal reconcile requires the owner MachinePool and its Cluster: pausing and deleting also work after
+	// they're gone.
 	ownerPool, err := controllers.GetOwnerMachinePool(ctx, ampr.Client, infraPool.ObjectMeta)
-	if err != nil {
-		return reconcile.Result{}, err
+	if err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
 	}
-	if ownerPool == nil {
-		log.Info("MachinePool Controller has not yet set OwnerRef")
-		return reconcile.Result{}, nil
-	}
-
-	// Fetch the Cluster.
-	ownerCluster, err := util.GetOwnerCluster(ctx, ampr.Client, ownerPool.ObjectMeta)
-	if err != nil {
-		return reconcile.Result{}, err
-	}
-	if ownerCluster == nil {
-		log.Info("Cluster Controller has not yet set OwnerRef")
-		return reconcile.Result{}, nil
-	}
-
-	log = log.WithValues("ownerCluster", ownerCluster.Name)
-
-	// Check if ControlPlaneRef is defined
-	if !ownerCluster.Spec.ControlPlaneRef.IsDefined() {
-		log.Info("Cluster ControlPlaneRef is not yet defined")
-		return reconcile.Result{}, nil
-	}
-
-	// Fetch the corresponding control plane which has all the interesting data.
-	controlPlane := &cplane.AROControlPlane{}
-	controlPlaneName := client.ObjectKey{
-		Namespace: ownerCluster.Namespace,
-		Name:      ownerCluster.Spec.ControlPlaneRef.Name,
-	}
-	if err := ampr.Client.Get(ctx, controlPlaneName, controlPlane); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	// For resources mode (ASO-based): NodePools can be created as soon as HcpOpenShiftCluster is ready
-	// The kubeconfig will be generated after the first NodePool is created
-	// Check if HcpClusterReady condition is true
-	hcpClusterReady := false
-	for _, condition := range controlPlane.Status.Conditions {
-		if condition.Type == cplane.HcpClusterReadyCondition && condition.Status == metav1.ConditionTrue {
-			hcpClusterReady = true
-			break
+	var ownerCluster *clusterv1.Cluster
+	if ownerPool != nil {
+		ownerCluster, err = util.GetOwnerCluster(ctx, ampr.Client, ownerPool.ObjectMeta)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, err
 		}
 	}
 
-	if !hcpClusterReady {
-		log.Info("Waiting for HcpOpenShiftCluster to be ready before creating NodePools")
-		return reconcile.Result{}, nil
-	}
-
-	// If ControlPlaneInitialized is explicitly false (not nil), respect that
-	// But if it's nil or true, allow NodePool creation when HcpClusterReady
-	if controlPlane.Status.Initialization != nil && !controlPlane.Status.Initialization.ControlPlaneInitialized {
-		// Only block if explicitly set to false AND HcpCluster is ready
-		// This handles the case where control plane is being deleted or has failed
-		if controlPlane.Status.Ready {
-			log.V(4).Info("ControlPlane explicitly marked as not initialized but will proceed since HcpCluster is ready")
-		}
-	}
-
-	// Create the scope.
-	acpScope, err := scope.NewAROMachinePoolScope(ctx, scope.AROMachinePoolScopeParams{
+	// These are the only patch helpers of the AROMachinePool and its MachinePool. They're deferred first, so they
+	// persist all changes after everything else in this reconcile has run.
+	mpScope, err := scope.NewAROMachinePoolScope(scope.AROMachinePoolScopeParams{
 		Client:         ampr.Client,
 		Cluster:        ownerCluster,
 		MachinePool:    ownerPool,
-		ControlPlane:   controlPlane,
 		AROMachinePool: infraPool,
-		Cache:          nil,
-		Timeouts:       ampr.Timeouts,
 	})
 	if err != nil {
-		return reconcile.Result{}, errors.Wrap(err, "failed to create AROMachinePool scope")
+		return ctrl.Result{}, fmt.Errorf("failed to create AROMachinePool scope: %w", err)
 	}
-
-	// Always patch when exiting so we can persist changes to finalizers and status
 	defer func() {
-		if err := acpScope.PatchObject(ctx); err != nil && resultErr == nil {
+		if err := mpScope.PatchObject(ctx); err != nil && resultErr == nil {
 			resultErr = err
-			result = reconcile.Result{}
+			result = ctrl.Result{}
 		}
-		if err := acpScope.PatchCAPIMachinePoolObject(ctx); err != nil && resultErr == nil {
+		if err := mpScope.PatchCAPIMachinePoolObject(ctx); err != nil && resultErr == nil {
 			resultErr = err
-			result = reconcile.Result{}
+			result = ctrl.Result{}
 		}
 	}()
 
-	// Return early if the object or Cluster is paused.
-	if annotations.IsPaused(ownerCluster, infraPool) {
-		log.Info("AROMachinePool or linked Cluster is marked as paused. Won't reconcile normally")
-		return ampr.reconcilePause(ctx, acpScope)
+	// Pausing and deleting don't depend on the owners or the control plane, so they're handled before they're
+	// required.
+	if isPaused(ownerCluster, infraPool) {
+		return ampr.reconcilePause(ctx, mpScope)
 	}
-
-	// Handle deleted machine pools
 	if !infraPool.DeletionTimestamp.IsZero() {
-		return ampr.reconcileDelete(ctx, acpScope)
+		return ampr.reconcileDelete(ctx, mpScope)
 	}
-
-	// Handle non-deleted clusters
-	return ampr.reconcileNormal(ctx, acpScope)
+	if ownerPool == nil {
+		log.V(4).Info("MachinePool Controller has not yet set OwnerRef")
+		return ctrl.Result{}, nil
+	}
+	if ownerCluster == nil {
+		log.V(4).Info("Cluster Controller has not yet set OwnerRef")
+		return ctrl.Result{}, nil
+	}
+	return ampr.reconcileNormal(ctx, mpScope)
 }
 
-func (ampr *AROMachinePoolReconciler) reconcileNormal(ctx context.Context, scope *scope.AROMachinePoolScope) (reconcile.Result, error) {
+// isPaused reports whether the machine pool or its Cluster, if any, is paused.
+func isPaused(cluster *clusterv1.Cluster, machinePool *infrav2exp.AROMachinePool) bool {
+	return annotations.HasPaused(machinePool) || (cluster != nil && ptr.Deref(cluster.Spec.Paused, false))
+}
+
+// clusterControlPlaneRefChanged matches an update of a Cluster that sets or changes spec.controlPlaneRef.
+func clusterControlPlaneRefChanged() predicate.Funcs {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldCluster, okOld := e.ObjectOld.(*clusterv1.Cluster)
+			newCluster, okNew := e.ObjectNew.(*clusterv1.Cluster)
+			return okOld && okNew && oldCluster.Spec.ControlPlaneRef != newCluster.Spec.ControlPlaneRef
+		},
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+	}
+}
+
+func (ampr *AROMachinePoolReconciler) reconcileNormal(ctx context.Context, mpScope *scope.AROMachinePoolScope) (ctrl.Result, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROMachinePoolReconciler.reconcileNormal")
 	defer done()
 
-	log.Info("Reconciling AROMachinePool")
+	log.V(4).Info("reconciling normally")
 
+	infraPool := mpScope.InfraMachinePool
 	// Register the finalizer immediately to avoid orphaning Azure resources on delete
-	needsPatch := controllerutil.AddFinalizer(scope.InfraMachinePool, infrav2exp.AROMachinePoolFinalizer)
+	needsPatch := controllerutil.AddFinalizer(infraPool, infrav2exp.AROMachinePoolFinalizer)
 	// Register the block-move annotation immediately to avoid moving un-paused ASO resources
-	needsPatch = controllers.AddBlockMoveAnnotation(scope.InfraMachinePool) || needsPatch
+	needsPatch = controllers.AddBlockMoveAnnotation(infraPool) || needsPatch
 	if needsPatch {
-		if err := scope.PatchObject(ctx); err != nil {
-			return reconcile.Result{}, err
-		}
+		return ctrl.Result{Requeue: true}, nil
 	}
 
-	svc, err := ampr.createAROMachinePoolService(scope, scope.Cluster, ampr.Tracker, ampr.Timeouts.DefaultedAzureServiceReconcileTimeout())
+	controlPlane, waiting, err := ampr.controlPlane(ctx, mpScope.Cluster)
 	if err != nil {
-		return reconcile.Result{}, errors.Wrap(err, "failed to create an AROMachinePoolService")
-	}
-
-	if err := svc.Reconcile(ctx); err != nil {
-		scope.SetAgentPoolReady(false)
-		// Always set the error condition to ensure validation errors are surfaced
-		conditions.Set(scope.InfraMachinePool, metav1.Condition{
-			Type:    string(infrav1.AgentPoolsReadyCondition),
-			Status:  metav1.ConditionFalse,
-			Reason:  infrav1.FailedReason,
-			Message: err.Error(),
-		})
-
-		// Handle transient and terminal errors
-		log := log.WithValues("name", scope.InfraMachinePool.Name, "namespace", scope.InfraMachinePool.Namespace)
-		var reconcileError azure.ReconcileError
-		if errors.As(err, &reconcileError) {
-			if reconcileError.IsTerminal() {
-				log.Error(err, "failed to reconcile AROMachinePool")
-				return reconcile.Result{}, nil
-			}
-
-			if reconcileError.IsTransient() {
-				log.V(4).Info("requeuing due to transient failure", "error", err)
-				if scope.InfraMachinePool.Status.ProvisioningState == infrav1.UpdatingReason {
-					scope.SetAgentPoolReady(true)
-				}
-				return reconcile.Result{RequeueAfter: reconcileError.RequeueAfter()}, nil
-			}
-
-			return reconcile.Result{}, errors.Wrap(err, "failed to reconcile AROMachinePool")
+		if errors.Is(err, errMachinePoolWithoutAROControlPlane) {
+			setMachinePoolNotReady(infraPool, invalidControlPlaneReason, err.Error())
 		}
-
-		return reconcile.Result{}, errors.Wrapf(err, "error creating AROMachinePool %s/%s", scope.InfraMachinePool.Namespace, scope.InfraMachinePool.Name)
+		return ctrl.Result{}, err
+	}
+	if controlPlane == nil {
+		// The Cluster and AROControlPlane watches reconcile the machine pool when the control plane is referenced and
+		// exists.
+		log.V(4).Info("waiting for the AROControlPlane", "reason", waiting)
+		setMachinePoolNotReady(infraPool, waitingForControlPlaneReason, waiting)
+		return ctrl.Result{}, nil
 	}
 
-	// No errors, so mark us ready so the Cluster API Cluster Controller can pull it
-	scope.SetAgentPoolReady(true)
-	conditions.Set(scope.InfraMachinePool, metav1.Condition{
-		Type:   string(infrav1.AgentPoolsReadyCondition),
-		Status: metav1.ConditionTrue,
-		Reason: provisioningStateSucceeded,
-	})
-	return reconcile.Result{}, nil
+	requeueAfter, err := ampr.newMachinePoolService(mpScope).Reconcile(ctx, controlPlane)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to reconcile AROMachinePool %s/%s: %w", infraPool.Namespace, infraPool.Name, err)
+	}
+	log.V(4).Info("reconciled AROMachinePool", "ready", infraPool.Status.Ready)
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
-func (ampr *AROMachinePoolReconciler) reconcilePause(ctx context.Context, scope *scope.AROMachinePoolScope) (reconcile.Result, error) {
-	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROMachinePool.reconcilePause")
+// controlPlane returns the AROControlPlane of the cluster. While the Cluster doesn't reference it yet or it doesn't
+// exist, it returns nil and why.
+func (ampr *AROMachinePoolReconciler) controlPlane(ctx context.Context, cluster *clusterv1.Cluster) (*cplane.AROControlPlane, string, error) {
+	ref := cluster.Spec.ControlPlaneRef
+	if !ref.IsDefined() {
+		return nil, fmt.Sprintf("Waiting for Cluster %s to reference its AROControlPlane", cluster.Name), nil
+	}
+	if ref.APIGroup != cplane.GroupVersion.Group || ref.Kind != cplane.AROControlPlaneKind {
+		return nil, "", reconcile.TerminalError(errMachinePoolWithoutAROControlPlane)
+	}
+	controlPlane := &cplane.AROControlPlane{}
+	err := ampr.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: ref.Name}, controlPlane)
+	if apierrors.IsNotFound(err) {
+		return nil, fmt.Sprintf("Waiting for AROControlPlane %s to exist", ref.Name), nil
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("failed to get AROControlPlane %s: %w", ref.Name, err)
+	}
+	return controlPlane, "", nil
+}
+
+func (ampr *AROMachinePoolReconciler) reconcilePause(ctx context.Context, mpScope *scope.AROMachinePoolScope) (ctrl.Result, error) {
+	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROMachinePoolReconciler.reconcilePause")
 	defer done()
 
-	log.Info("Reconciling AROMachinePool pause")
+	log.V(4).Info("reconciling pause")
 
-	svc, err := ampr.createAROMachinePoolService(scope, scope.Cluster, ampr.Tracker, ampr.Timeouts.DefaultedAzureServiceReconcileTimeout())
-	if err != nil {
-		return reconcile.Result{}, errors.Wrap(err, "failed to create an AROMachinePoolService")
+	if err := ampr.newMachinePoolService(mpScope).Pause(ctx); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to pause AROMachinePool %s/%s: %w", mpScope.InfraMachinePool.Namespace, mpScope.InfraMachinePool.Name, err)
 	}
+	controllers.RemoveBlockMoveAnnotation(mpScope.InfraMachinePool)
 
-	if err := svc.Pause(ctx); err != nil {
-		return reconcile.Result{}, errors.Wrapf(err, "error pausing AROMachinePool %s/%s", scope.InfraMachinePool.Namespace, scope.InfraMachinePool.Name)
-	}
-	controllers.RemoveBlockMoveAnnotation(scope.InfraMachinePool)
-
-	return reconcile.Result{}, nil
+	return ctrl.Result{}, nil
 }
 
-func (ampr *AROMachinePoolReconciler) reconcileDelete(ctx context.Context, scope *scope.AROMachinePoolScope) (reconcile.Result, error) {
+// reconcileDelete deletes the ASO resources and removes the finalizer once they're gone. It doesn't depend on the
+// owners: when the whole cluster is deleted, CAPI deletes the MachinePools before the control plane, so the node pool
+// is deleted, and a CAPZ pause cleared, before its HcpOpenShiftCluster.
+func (ampr *AROMachinePoolReconciler) reconcileDelete(ctx context.Context, mpScope *scope.AROMachinePoolScope) (ctrl.Result, error) {
 	ctx, log, done := tele.StartSpanWithLogger(ctx, "controllers.AROMachinePoolReconciler.reconcileDelete")
 	defer done()
 
-	log.Info("Reconciling AROMachinePool delete")
+	log.V(4).Info("reconciling delete")
 
-	// If the entire cluster is being deleted, the ARO cluster deletion will handle the node pool.
-	if scope.Cluster != nil && scope.Cluster.DeletionTimestamp.IsZero() {
-		svc, err := ampr.createAROMachinePoolService(scope, scope.Cluster, ampr.Tracker, ampr.Timeouts.DefaultedAzureServiceReconcileTimeout())
-		if err != nil {
-			return reconcile.Result{}, errors.Wrap(err, "failed to create an AROMachinePoolService")
-		}
-
-		if err := svc.Delete(ctx); err != nil {
-			// Handle transient errors
-			var reconcileError azure.ReconcileError
-			if errors.As(err, &reconcileError) && reconcileError.IsTransient() {
-				if azure.IsOperationNotDoneError(reconcileError) {
-					log.V(2).Info("AROMachinePool delete not done", "error", reconcileError.Error())
-				} else {
-					log.V(2).Info("transient failure to delete AROMachinePool, retrying")
-				}
-				return reconcile.Result{RequeueAfter: reconcileError.RequeueAfter()}, nil
-			}
-			return reconcile.Result{}, errors.Wrapf(err, "error deleting AROMachinePool %s/%s", scope.InfraMachinePool.Namespace, scope.InfraMachinePool.Name)
-		}
+	infraPool := mpScope.InfraMachinePool
+	if err := ampr.newMachinePoolService(mpScope).Delete(ctx); err != nil {
+		return ctrl.Result{}, fmt.Errorf("failed to delete AROMachinePool %s/%s: %w", infraPool.Namespace, infraPool.Name, err)
+	}
+	if len(infraPool.Status.Resources) > 0 {
+		log.V(4).Info("waiting for resources to be deleted", "remainingResources", len(infraPool.Status.Resources))
+		return ctrl.Result{RequeueAfter: aroMachinePoolDeleteRequeueAfter}, nil
 	}
 
-	controllerutil.RemoveFinalizer(scope.InfraMachinePool, infrav2exp.AROMachinePoolFinalizer)
-
-	if err := scope.PatchObject(ctx); err != nil {
-		return reconcile.Result{}, err
-	}
-
-	return reconcile.Result{}, nil
+	controllerutil.RemoveFinalizer(infraPool, infrav2exp.AROMachinePoolFinalizer)
+	return ctrl.Result{}, nil
 }
