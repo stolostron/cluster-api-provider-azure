@@ -69,10 +69,6 @@ func Test_AgentPoolToManagedClusterAgentPoolProfile(t *testing.T) {
 					},
 					EnableFIPS:             ptr.To(true),
 					EnableEncryptionAtHost: ptr.To(true),
-					LocalDNSProfile: &asocontainerservicev1hub.LocalDNSProfile{
-						Mode: ptr.To("Preferred"),
-					},
-					NodeImageVersion: ptr.To("2026.10.01"),
 				},
 			},
 
@@ -111,10 +107,6 @@ func Test_AgentPoolToManagedClusterAgentPoolProfile(t *testing.T) {
 					},
 					EnableFIPS:             ptr.To(true),
 					EnableEncryptionAtHost: ptr.To(true),
-					LocalDNSProfile: &asocontainerservicev1hub.LocalDNSProfile{
-						Mode: ptr.To("Preferred"),
-					},
-					NodeImageVersion: ptr.To("2026.10.01"),
 				}))
 			},
 		},

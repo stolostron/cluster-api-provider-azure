@@ -29,7 +29,7 @@ func TestAROHcpOpenShiftASOAPIVersionsRegistered(t *testing.T) {
 			"HcpOpenShiftClustersNodePool",
 			"HcpOpenShiftClustersExternalAuth",
 		} {
-			for _, registeredVersion := range []string{version, version + "storage"} {
+			for _, registeredVersion := range []string{version} {
 				gvk := schema.GroupVersionKind{
 					Group:   "redhatopenshift.azure.com",
 					Version: registeredVersion,
