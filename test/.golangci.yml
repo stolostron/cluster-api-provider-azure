@@ -51,6 +51,9 @@ linters:
     - usetesting # reports uses of functions with replacement inside the testing package
     - whitespace # unnecessary newlines
   settings:
+    govet:
+      disable:
+        - inline # The analyzer cannot inline generic replacements such as maps.Clone yet.
     ginkgolinter:
       forbid-focus-container: true
     gocritic:
@@ -173,6 +176,18 @@ linters:
   exclusions:
     generated: lax
     rules:
+      # Keep pre-existing test helpers unchanged during the Go security update.
+      - linters: [staticcheck]
+        path: ^e2e/(azure_gpu|azure_kuberay|helpers)\.go$
+        text: '^QF1012:'
+      # Helm arguments and file paths are selected by the test runner.
+      - linters: [gosec]
+        path: ^e2e/azure_kuberay\.go$
+        text: '^G204:'
+        source: 'exec\.CommandContext\(ctx, "helm", "repo", "add"'
+      - linters: [gosec]
+        path: ^(e2e/helpers|logger)\.go$
+        text: '^G703:'
       - linters:
           - dogsled
           - godot
@@ -246,11 +261,16 @@ linters:
       - linters:
         - staticcheck
         path: .*\.go$
-        text: 'SA1019: "sigs.k8s.io\/cluster-api/api/core/v1beta1" is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
+        text: 'SA1019: "?sigs.k8s.io/cluster-api/api/core/v1beta1"? is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
       - linters:
         - staticcheck
         path: .*\.go$
-        text: 'SA1019: "sigs.k8s.io/cluster-api/util/deprecated/.*" is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
+        text: 'SA1019: "?sigs.k8s.io/cluster-api/util/deprecated/[^ ]*"? is deprecated: This package is deprecated and is going to be removed when support for v1beta1 will be dropped.'
+      # Backward-compatibility tests must continue exercising deprecated API fields.
+      - linters:
+          - staticcheck
+        path: .*\.go$
+        text: 'SA1019: \(sigs.k8s.io/cluster-api-provider-azure/(api|exp/api)/v1beta1\.[^)]*\)\.(SubnetName|AcceleratedNetworking|RoleAssignmentName|ResourceID) is deprecated:'
       # Ignore CAPZ v1beta1 deprecations (SharedGallery, VMState) still used for backward compatibility.
       - linters:
           - staticcheck
