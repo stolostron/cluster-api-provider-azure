@@ -61,7 +61,7 @@ const fakeSubscriptionID = "123"
 func specToString(spec any) string {
 	var sb strings.Builder
 	sb.WriteString("{ ")
-	fmt.Fprintf(&sb, "%+v ", spec)
+	sb.WriteString(fmt.Sprintf("%+v ", spec))
 	sb.WriteString("}")
 	return sb.String()
 }
@@ -70,7 +70,7 @@ func specArrayToString[T any](specs []T) string {
 	var sb strings.Builder
 	sb.WriteString("[\n")
 	for _, spec := range specs {
-		fmt.Fprintf(&sb, "\t%+v\n", specToString(spec))
+		sb.WriteString(fmt.Sprintf("\t%+v\n", specToString(spec)))
 	}
 	sb.WriteString("]")
 

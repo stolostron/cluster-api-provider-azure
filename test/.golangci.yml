@@ -176,6 +176,18 @@ linters:
   exclusions:
     generated: lax
     rules:
+      # Keep pre-existing test helpers unchanged during the Go security update.
+      - linters: [staticcheck]
+        path: ^e2e/(azure_gpu|azure_kuberay|helpers)\.go$
+        text: '^QF1012:'
+      # Helm arguments and file paths are selected by the test runner.
+      - linters: [gosec]
+        path: ^e2e/azure_kuberay\.go$
+        text: '^G204:'
+        source: 'exec\.CommandContext\(ctx, "helm", "repo", "add"'
+      - linters: [gosec]
+        path: ^(e2e/helpers|logger)\.go$
+        text: '^G703:'
       - linters:
           - dogsled
           - godot

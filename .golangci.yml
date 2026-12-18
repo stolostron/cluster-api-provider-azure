@@ -208,6 +208,53 @@ linters:
   exclusions:
     generated: lax
     rules:
+      # Keep the Go security update free of source changes. These existing findings
+      # from the newer analyzers are handled separately upstream.
+      - linters: [errchkjson]
+        path: ^internal/api/v1beta1/(azurecluster|azureclustertemplate|azuremachine|azuremanagedcontrolplanetemplate)_default_test\.go$
+        text: 'Error return value of `encoding/json.MarshalIndent` is not checked'
+      - linters: [staticcheck]
+        path: ^(azure/scope/cluster_test|internal/test/record/logger|test/e2e/(azure_gpu|azure_kuberay|helpers))\.go$
+        text: '^QF1012:'
+      - linters: [staticcheck]
+        path: ^internal/webhooks/azuremachine_validation\.go$
+        text: '^S1009:'
+      - linters: [unparam]
+        path: ^azure/services/aso/aso\.go$
+        text: 'createOrUpdateResource - result 0 \(T\) is always nil'
+      - linters: [loggercheck]
+        path: ^controllers/azureasomanagedcontrolplane_controller\.go$
+        source: 'log\.V\(4\)\.Info\("retrieved access token"'
+        text: 'logging value may panic when nil because its element type implements fmt.Stringer'
+      - linters: [nolintlint]
+        path: ^(controllers/azureasomanagedcontrolplane_controller_test|internal/api/v1beta1/azuremachine_default_test|internal/exp/api/v1beta1/azuremachinepool_default_test)\.go$
+        text: 'directive `//nolint:staticcheck` is unused for linter "staticcheck"'
+      # net/http supplies the validated protocol string used by these test responses.
+      - linters: [gosec]
+        path: ^azure/defaults_test\.go$
+        text: '^G705:'
+        source: 'fmt\.Fprintf\(w, "Hello, %s", r\.Proto\)'
+      # The credentials literal names a fixture file, not an embedded secret.
+      - linters: [gosec]
+        path: ^azure/scope/identity_test\.go$
+        text: '^G101:'
+      - linters: [nolintlint]
+        path: ^azure/scope/identity_test\.go$
+        text: 'directive `//nolint:gosec` is unused for linter "gosec"'
+        source: 'credsPath := "../../test/setup/credentials\.json"'
+      # Tracing shutdown needs a fresh context after its parent has been canceled.
+      - linters: [gosec]
+        path: ^pkg/ot/traces\.go$
+        text: '^G118:'
+      # Helm repository arguments come from the e2e test definition.
+      - linters: [gosec]
+        path: ^test/e2e/azure_kuberay\.go$
+        text: '^G204:'
+        source: 'exec\.CommandContext\(ctx, "helm", "repo", "add"'
+      # The test runner selects its SSH key and artifact/configuration paths.
+      - linters: [gosec]
+        path: ^test/(e2e/helpers|logger)\.go$
+        text: '^G703:'
       # Only run kubeapilinter on API type files (not tests, webhooks, validation, conversion, defaults)
       - linters:
           - kubeapilinter

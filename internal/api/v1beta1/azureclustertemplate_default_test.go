@@ -148,14 +148,8 @@ func TestVnetTemplateDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterTemplateVnetTemplate(tc.clusterTemplate)
 			if !reflect.DeepEqual(tc.clusterTemplate, tc.outputTemplate) {
-				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
-				actual, err := json.MarshalIndent(tc.clusterTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
+				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				actual, _ := json.MarshalIndent(tc.clusterTemplate, "", "\t")
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -657,14 +651,8 @@ func TestSubnetsTemplateDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterTemplateSubnetsTemplate(tc.clusterTemplate)
 			if !reflect.DeepEqual(tc.clusterTemplate, tc.outputTemplate) {
-				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
-				actual, err := json.MarshalIndent(tc.clusterTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
+				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				actual, _ := json.MarshalIndent(tc.clusterTemplate, "", "\t")
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -755,14 +743,8 @@ func TestAPIServerLBClassDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultLoadBalancerClassSpecAPIServerLB(&tc.clusterTemplate.Spec.Template.Spec.NetworkSpec.APIServerLB)
 			if !reflect.DeepEqual(tc.clusterTemplate, tc.outputTemplate) {
-				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
-				actual, err := json.MarshalIndent(tc.clusterTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
+				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				actual, _ := json.MarshalIndent(tc.clusterTemplate, "", "\t")
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -1181,14 +1163,8 @@ func TestNodeOutboundLBClassDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterTemplateNodeOutboundLB(tc.clusterTemplate)
 			if !reflect.DeepEqual(tc.clusterTemplate, tc.outputTemplate) {
-				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
-				actual, err := json.MarshalIndent(tc.clusterTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
+				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				actual, _ := json.MarshalIndent(tc.clusterTemplate, "", "\t")
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
@@ -1357,14 +1333,8 @@ func TestBastionTemplateDefaults(t *testing.T) {
 			t.Parallel()
 			setDefaultAzureClusterTemplateBastionTemplate(tc.clusterTemplate)
 			if !reflect.DeepEqual(tc.clusterTemplate, tc.outputTemplate) {
-				expected, err := json.MarshalIndent(tc.outputTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
-				actual, err := json.MarshalIndent(tc.clusterTemplate, "", "\t")
-				if err != nil {
-					t.Fatal(err)
-				}
+				expected, _ := json.MarshalIndent(tc.outputTemplate, "", "\t")
+				actual, _ := json.MarshalIndent(tc.clusterTemplate, "", "\t")
 				t.Errorf("Expected %s, got %s", string(expected), string(actual))
 			}
 		})
