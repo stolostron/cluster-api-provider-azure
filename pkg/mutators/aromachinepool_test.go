@@ -21,12 +21,14 @@ import (
 	"errors"
 	"testing"
 
-	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20261001"
+	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
 	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
@@ -154,7 +156,7 @@ func TestReconcileAROAutoscaling(t *testing.T) {
 			expectedErr: errors.New("failed to enable autoscaling, replicas are already being managed by not-aro-hcp according to MachinePool mp's cluster.x-k8s.io/replicas-managed-by annotation"),
 		},
 		{
-			name:        "autoscaling enabled with empty config, adds annotation",
+			name:        "empty autoscaling config leaves annotation unset",
 			autoScaling: map[string]interface{}{},
 			machinePool: &clusterv1.MachinePool{
 				ObjectMeta: metav1.ObjectMeta{
@@ -221,8 +223,8 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 		aroMachinePool     *infrav1exp.AROMachinePool
 		machinePool        *clusterv1.MachinePool
 		hcpClusterName     string
-		autoScalingConfig  map[string]interface{}
 		expectedAnnotation string
+		expectedReplicas   int64
 		expectedErr        error
 	}{
 		{
@@ -233,13 +235,15 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 						{
 							Raw: mustMarshalJSON(&unstructured.Unstructured{
 								Object: map[string]interface{}{
-									"apiVersion": "redhatopenshift.azure.com/v20261001",
+									"apiVersion": "redhatopenshift.azure.com/v20260901preview",
 									"kind":       "HcpOpenShiftClustersNodePool",
 									"metadata": map[string]interface{}{
 										"name": "test-nodepool",
 									},
 									"spec": map[string]interface{}{
-										"properties": map[string]interface{}{},
+										"properties": map[string]interface{}{
+											"replicas": int64(1),
+										},
 									},
 								},
 							}),
@@ -252,10 +256,11 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 					Name:        "test-mp",
 					Annotations: map[string]string{},
 				},
+				Spec: clusterv1.MachinePoolSpec{Replicas: ptr.To[int32](2)},
 			},
 			hcpClusterName:     "test-cluster",
-			autoScalingConfig:  nil,
 			expectedAnnotation: "",
+			expectedReplicas:   2,
 		},
 		{
 			name: "autoscaling enabled, sets annotation",
@@ -265,13 +270,14 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 						{
 							Raw: mustMarshalJSON(&unstructured.Unstructured{
 								Object: map[string]interface{}{
-									"apiVersion": "redhatopenshift.azure.com/v20261001",
+									"apiVersion": "redhatopenshift.azure.com/v20260901preview",
 									"kind":       "HcpOpenShiftClustersNodePool",
 									"metadata": map[string]interface{}{
 										"name": "test-nodepool",
 									},
 									"spec": map[string]interface{}{
 										"properties": map[string]interface{}{
+											"replicas": int64(1),
 											"autoScaling": map[string]interface{}{
 												"min": int64(3),
 												"max": int64(10),
@@ -289,13 +295,11 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 					Name:        "test-mp",
 					Annotations: map[string]string{},
 				},
+				Spec: clusterv1.MachinePoolSpec{Replicas: ptr.To[int32](2)},
 			},
-			hcpClusterName: "test-cluster",
-			autoScalingConfig: map[string]interface{}{
-				"min": int64(3),
-				"max": int64(10),
-			},
+			hcpClusterName:     "test-cluster",
 			expectedAnnotation: infrav1exp.ReplicasManagedByARO,
+			expectedReplicas:   1,
 		},
 		{
 			name: "no HcpOpenShiftClustersNodePool returns error",
@@ -318,13 +322,19 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			g := NewGomegaWithT(t)
 
-			mutator := SetHcpOpenShiftNodePoolDefaults(nil, test.aroMachinePool, test.hcpClusterName, test.machinePool)
-			_, err := ApplyMutators(ctx, test.aroMachinePool.Spec.Resources, mutator)
+			mutator := SetHcpOpenShiftNodePoolDefaults(test.hcpClusterName, test.machinePool)
+			actual, err := ApplyMutators(ctx, test.aroMachinePool.Spec.Resources, mutator)
 
 			if test.expectedErr != nil {
 				g.Expect(err).To(MatchError(test.expectedErr))
 			} else {
 				g.Expect(err).NotTo(HaveOccurred())
+				if test.expectedReplicas > 0 {
+					replicas, found, err := unstructured.NestedInt64(actual[0].UnstructuredContent(), "spec", "properties", "replicas")
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(found).To(BeTrue())
+					g.Expect(replicas).To(Equal(test.expectedReplicas))
+				}
 
 				// Check if annotation was set correctly
 				if test.expectedAnnotation != "" {
@@ -338,30 +348,89 @@ func TestSetHcpOpenShiftNodePoolDefaults(t *testing.T) {
 	}
 }
 
-func TestSetHcpOpenShiftNodePoolDefaultsSupportsPreviewAndGA(t *testing.T) {
-	for _, version := range []string{"v20260901preview", "v20261001"} {
-		t.Run(version, func(t *testing.T) {
-			g := NewGomegaWithT(t)
-			resource := &unstructured.Unstructured{}
-			resource.SetAPIVersion("redhatopenshift.azure.com/" + version)
-			resource.SetKind("HcpOpenShiftClustersNodePool")
-			resource.SetName("test-nodepool")
-			resource.Object["spec"] = map[string]interface{}{}
-
-			pool := &infrav1exp.AROMachinePool{
-				Spec: infrav1exp.AROMachinePoolSpec{
-					Resources: []runtime.RawExtension{{Raw: mustMarshalJSON(resource)}},
-				},
+func TestSetNodePoolOwner(t *testing.T) {
+	tests := []struct {
+		name      string
+		owner     map[string]interface{}
+		wantOwner map[string]interface{}
+		wantErr   string
+	}{
+		{
+			name:      "missing owner is set",
+			wantOwner: map[string]interface{}{"name": "hcp"},
+		},
+		{
+			name:      "empty owner name is set",
+			owner:     map[string]interface{}{"name": ""},
+			wantOwner: map[string]interface{}{"name": "hcp"},
+		},
+		{
+			name:      "matching owner is kept",
+			owner:     map[string]interface{}{"name": "hcp"},
+			wantOwner: map[string]interface{}{"name": "hcp"},
+		},
+		{
+			name:    "mismatched owner name is incompatible",
+			owner:   map[string]interface{}{"name": "other"},
+			wantErr: "value at spec.resources[0].spec.owner.name set by user to other but CAPZ must set it to hcp",
+		},
+		{
+			name:    "armId is incompatible",
+			owner:   map[string]interface{}{"armId": "/subscriptions/sub/resourceGroups/rg/providers/Microsoft.RedHatOpenShift/hcpOpenShiftClusters/hcp"},
+			wantErr: "value at spec.resources[0].spec.owner.armId set by user to /subscriptions/sub",
+		},
+		{
+			name:    "unexpected owner field is incompatible",
+			owner:   map[string]interface{}{"name": "hcp", "kind": "HcpOpenShiftCluster"},
+			wantErr: "value at spec.resources[0].spec.owner.kind set by user to HcpOpenShiftCluster",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g := NewWithT(t)
+			nodePool := &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{}}}
+			if tc.owner != nil {
+				g.Expect(unstructured.SetNestedMap(nodePool.Object, tc.owner, "spec", "owner")).To(Succeed())
 			}
-			mutator := SetHcpOpenShiftNodePoolDefaults(nil, pool, "test-cluster", &clusterv1.MachinePool{})
 
-			mutatedResources, err := ApplyMutators(t.Context(), pool.Spec.Resources, mutator)
+			err := setNodePoolOwner(nodePool, "hcp", "spec.resources[0]", logr.Discard())
+			if tc.wantErr != "" {
+				g.Expect(err).To(MatchError(ContainSubstring(tc.wantErr)))
+				g.Expect(errors.As(err, &Incompatible{})).To(BeTrue())
+				owner, _, _ := unstructured.NestedMap(nodePool.Object, "spec", "owner")
+				g.Expect(owner).To(Equal(tc.owner), "a rejected owner must not be changed")
+				return
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			owner, _, _ := unstructured.NestedMap(nodePool.Object, "spec", "owner")
+			g.Expect(owner).To(Equal(tc.wantOwner))
+		})
+	}
+}
 
-			g.Expect(err).NotTo(HaveOccurred())
-			owner, found, err := unstructured.NestedMap(mutatedResources[0].UnstructuredContent(), "spec", "owner")
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(found).To(BeTrue())
-			g.Expect(owner).To(HaveKeyWithValue("name", "test-cluster"))
+func TestSetHcpOpenShiftNodePoolDefaults_IncompatibleOwnerKeepsMachinePool(t *testing.T) {
+	nodePool := map[string]interface{}{
+		"apiVersion": "redhatopenshift.azure.com/v20260901preview",
+		"kind":       "HcpOpenShiftClustersNodePool",
+		"metadata":   map[string]interface{}{"name": "np"},
+		"spec": map[string]interface{}{
+			"owner":      map[string]interface{}{"name": "other"},
+			"properties": map[string]interface{}{"autoScaling": map[string]interface{}{"min": int64(1), "max": int64(3)}},
+		},
+	}
+	for name, annotations := range map[string]map[string]string{
+		"autoscaling would claim the replicas":      nil,
+		"autoscaling would keep the ARO annotation": {clusterv1.ReplicasManagedByAnnotation: infrav1exp.ReplicasManagedByARO},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			machinePool := &clusterv1.MachinePool{ObjectMeta: metav1.ObjectMeta{Name: "mp", Annotations: annotations}}
+			original := machinePool.DeepCopy()
+
+			_, err := ApplyMutators(t.Context(), []runtime.RawExtension{{Raw: mustMarshalJSON(&unstructured.Unstructured{Object: nodePool})}},
+				SetHcpOpenShiftNodePoolDefaults("hcp", machinePool))
+			g.Expect(errors.As(err, &Incompatible{})).To(BeTrue(), "expected an incompatible owner, got %v", err)
+			g.Expect(machinePool).To(Equal(original))
 		})
 	}
 }

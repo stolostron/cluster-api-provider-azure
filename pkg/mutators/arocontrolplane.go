@@ -19,180 +19,39 @@ package mutators
 import (
 	"context"
 	"fmt"
-	"strings"
 
-	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20261001"
+	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/secret"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"sigs.k8s.io/cluster-api-provider-azure/azure/scope"
-	controlv1 "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
-	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta2"
 	"sigs.k8s.io/cluster-api-provider-azure/util/tele"
 )
 
 var (
-	// ErrNoAROClusterDefined describes an AROControlPlane without a AROCluster.
-	ErrNoAROClusterDefined = fmt.Errorf("no %s AROCluster defined in AROControlPlane spec.resources", infrav1exp.GroupVersion.Group)
-
 	// ErrNoHcpOpenShiftClusterDefined describes an AROControlPlane without a HcpOpenShiftCluster.
 	ErrNoHcpOpenShiftClusterDefined = fmt.Errorf("no %s HcpOpenShiftCluster defined in AROControlPlane spec.resources", asoredhatopenshiftv2026.GroupVersion.Group)
 )
 
-// SetAROClusterDefaults propagates values defined by Cluster API to an ARO AROCluster.
-func SetAROClusterDefaults(_ client.Client, _ *controlv1.AROControlPlane, cluster *clusterv1beta1.Cluster) ResourcesMutator {
-	return func(ctx context.Context, us []*unstructured.Unstructured) error {
-		ctx, _, done := tele.StartSpanWithLogger(ctx, "mutators.SetAROClusterDefaults")
-		defer done()
+const (
+	adminCredentialsField    = "adminCredentials"
+	secretKeyField           = "key"
+	missingCredentialsReason = "because no userCredentials or adminCredentials are defined"
+)
 
-		var aroCluster *unstructured.Unstructured
-		var aroClusterPath string
-		for i, u := range us {
-			if u.GroupVersionKind().Group == infrav1exp.GroupVersion.Group &&
-				u.GroupVersionKind().Kind == "AROCluster" {
-				aroCluster = u
-				aroClusterPath = fmt.Sprintf("spec.resources[%d]", i)
-				break
-			}
-		}
-		if aroCluster == nil {
-			return reconcile.TerminalError(ErrNoAROClusterDefined)
-		}
-
-		if err := setAROClusterServiceCIDR(ctx, cluster, aroClusterPath, aroCluster); err != nil {
-			return err
-		}
-
-		if err := setAROClusterPodCIDR(ctx, cluster, aroClusterPath, aroCluster); err != nil {
-			return err
-		}
-
-		if err := setAROClusterCredentials(ctx, cluster, aroClusterPath, aroCluster); err != nil { //nolint:nolintlint // leave it as is
-			return err
-		}
-
-		return nil
-	}
-}
-
-func setAROClusterServiceCIDR(ctx context.Context, cluster *clusterv1beta1.Cluster, aroClusterPath string, aroCluster *unstructured.Unstructured) error {
-	_, log, done := tele.StartSpanWithLogger(ctx, "mutators.setAROClusterServiceCIDR")
-	defer done()
-
-	if cluster.Spec.ClusterNetwork == nil ||
-		cluster.Spec.ClusterNetwork.Services == nil ||
-		len(cluster.Spec.ClusterNetwork.Services.CIDRBlocks) == 0 {
-		return nil
-	}
-
-	capiCIDR := cluster.Spec.ClusterNetwork.Services.CIDRBlocks[0]
-
-	// AROCluster.v1api20210501.containerservice.azure.com does not contain the plural serviceCidrs field.
-	svcCIDRPath := []string{"spec", fieldNetworkProfile, fieldServiceCidr}
-	userSvcCIDR, found, err := unstructured.NestedString(aroCluster.UnstructuredContent(), svcCIDRPath...)
-	if err != nil {
-		return err
-	}
-	setSvcCIDR := mutation{
-		location: aroClusterPath + "." + strings.Join(svcCIDRPath, "."),
-		val:      capiCIDR,
-		reason:   fmt.Sprintf("because spec.clusterNetwork.services.cidrBlocks[0] in Cluster %s/%s is set to %s", cluster.Namespace, cluster.Name, capiCIDR),
-	}
-	if found && userSvcCIDR != capiCIDR {
-		return Incompatible{
-			mutation: setSvcCIDR,
-			userVal:  userSvcCIDR,
-		}
-	}
-	logMutation(log, setSvcCIDR)
-	return unstructured.SetNestedField(aroCluster.UnstructuredContent(), capiCIDR, svcCIDRPath...)
-}
-
-func setAROClusterPodCIDR(ctx context.Context, cluster *clusterv1beta1.Cluster, aroClusterPath string, aroCluster *unstructured.Unstructured) error {
-	_, log, done := tele.StartSpanWithLogger(ctx, "mutators.setAROClusterPodCIDR")
-	defer done()
-
-	if cluster.Spec.ClusterNetwork == nil ||
-		cluster.Spec.ClusterNetwork.Pods == nil ||
-		len(cluster.Spec.ClusterNetwork.Pods.CIDRBlocks) == 0 {
-		return nil
-	}
-
-	capiCIDR := cluster.Spec.ClusterNetwork.Pods.CIDRBlocks[0]
-
-	// AROCluster.v1api20210501.containerservice.azure.com does not contain the plural podCidrs field.
-	podCIDRPath := []string{"spec", fieldNetworkProfile, fieldPodCidr}
-	userPodCIDR, found, err := unstructured.NestedString(aroCluster.UnstructuredContent(), podCIDRPath...)
-	if err != nil {
-		return err
-	}
-	setPodCIDR := mutation{
-		location: aroClusterPath + "." + strings.Join(podCIDRPath, "."),
-		val:      capiCIDR,
-		reason:   fmt.Sprintf("because spec.clusterNetwork.pods.cidrBlocks[0] in Cluster %s/%s is set to %s", cluster.Namespace, cluster.Name, capiCIDR),
-	}
-	if found && userPodCIDR != capiCIDR {
-		return Incompatible{
-			mutation: setPodCIDR,
-			userVal:  userPodCIDR,
-		}
-	}
-	logMutation(log, setPodCIDR)
-	return unstructured.SetNestedField(aroCluster.UnstructuredContent(), capiCIDR, podCIDRPath...)
-}
-
-func setAROClusterCredentials(ctx context.Context, cluster *clusterv1beta1.Cluster, aroClusterPath string, aroCluster *unstructured.Unstructured) error {
-	_, log, done := tele.StartSpanWithLogger(ctx, "mutators.setAROClusterCredentials")
-	defer done()
-
-	// CAPZ only cares that some set of credentials is created by ARO, but not where. CAPZ will propagate
-	// whatever is defined in the ARO resource to the <cluster>-kubeconfig secret as expected by CAPI.
-
-	_, hasUserCreds, err := unstructured.NestedMap(aroCluster.UnstructuredContent(), "spec", "operatorSpec", "secrets", "userCredentials")
-	if err != nil {
-		return err
-	}
-	if hasUserCreds {
-		return nil
-	}
-
-	_, hasAdminCreds, err := unstructured.NestedMap(aroCluster.UnstructuredContent(), "spec", "operatorSpec", "secrets", fieldAdminCreds)
-	if err != nil {
-		return err
-	}
-	if hasAdminCreds {
-		return nil
-	}
-
-	secrets := map[string]interface{}{
-		fieldAdminCreds: map[string]interface{}{
-			"name":   cluster.Name + "-" + string(secret.Kubeconfig),
-			fieldKey: secret.KubeconfigDataName,
-		},
-	}
-
-	setCreds := mutation{
-		location: aroClusterPath + ".spec.operatorSpec.secrets",
-		val:      secrets,
-		reason:   noCredsReason,
-	}
-	logMutation(log, setCreds)
-	return unstructured.SetNestedMap(aroCluster.UnstructuredContent(), secrets, "spec", "operatorSpec", "secrets")
-}
-
-// VaultInfoProvider provides vault encryption key information.
-type VaultInfoProvider interface {
-	GetVaultInfo() (vaultName, keyName, keyVersion *string)
+// HcpOpenShiftClusterKubeconfigSecretName returns the name of the Secret ASO writes the HcpOpenShiftCluster admin
+// kubeconfig to when the HcpOpenShiftCluster doesn't define spec.operatorSpec.secrets. It differs from the CAPI
+// kubeconfig Secret (<cluster>-kubeconfig), which CAPZ derives from it and owns.
+func HcpOpenShiftClusterKubeconfigSecretName(clusterName string) string {
+	return clusterName + "-admin-kubeconfig"
 }
 
 // SetHcpOpenShiftClusterDefaults sets defaults for HcpOpenShiftCluster resources.
 // This mutator automatically sets owner references for HcpOpenShiftClustersExternalAuth resources.
-func SetHcpOpenShiftClusterDefaults(_ client.Client, _ *controlv1.AROControlPlane, cluster *clusterv1.Cluster) ResourcesMutator {
+func SetHcpOpenShiftClusterDefaults(cluster *clusterv1.Cluster) ResourcesMutator {
 	return func(ctx context.Context, us []*unstructured.Unstructured) error {
 		ctx, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetHcpOpenShiftClusterDefaults")
 		defer done()
@@ -233,98 +92,6 @@ func SetHcpOpenShiftClusterDefaults(_ client.Client, _ *controlv1.AROControlPlan
 	}
 }
 
-// SetHcpOpenShiftClusterEncryptionKey sets the ETCD encryption key version if KMS encryption is configured.
-// This mutator should run after the KeyVault service has created the encryption key.
-func SetHcpOpenShiftClusterEncryptionKey(vaultInfoProvider VaultInfoProvider) ResourcesMutator {
-	return func(ctx context.Context, us []*unstructured.Unstructured) error {
-		_, log, done := tele.StartSpanWithLogger(ctx, "mutators.SetHcpOpenShiftClusterEncryptionKey")
-		defer done()
-
-		// Find the HcpOpenShiftCluster
-		var hcpCluster *unstructured.Unstructured
-		var hcpClusterPath string
-		for i, u := range us {
-			if u.GroupVersionKind().Group == asoredhatopenshiftv2026.GroupVersion.Group &&
-				u.GroupVersionKind().Kind == scope.HcpClusterKindName {
-				hcpCluster = u
-				hcpClusterPath = fmt.Sprintf("spec.resources[%d]", i)
-				break
-			}
-		}
-		if hcpCluster == nil {
-			// No HcpOpenShiftCluster found, nothing to do
-			return nil
-		}
-
-		// Check if ETCD encryption with KMS is configured
-		etcdPath := []string{"spec", fieldProperties, "etcd", "dataEncryption"}
-		etcdEncryption, hasEtcdEncryption, err := unstructured.NestedMap(hcpCluster.UnstructuredContent(), etcdPath...)
-		if err != nil {
-			return err
-		}
-
-		if !hasEtcdEncryption {
-			// No ETCD encryption configured, nothing to do
-			return nil
-		}
-
-		// Check if KMS is configured
-		kmPath := []string{"customerManaged", "kms"}
-		_, hasKMS, err := unstructured.NestedFieldNoCopy(etcdEncryption, kmPath...)
-		if err != nil {
-			return err
-		}
-
-		if !hasKMS {
-			// KMS not configured, nothing to do
-			return nil
-		}
-
-		// Get vault info from provider
-		vaultName, keyName, keyVersion := vaultInfoProvider.GetVaultInfo()
-		if vaultName == nil || keyName == nil || keyVersion == nil {
-			log.V(2).Info("vault info not available yet, skipping encryption key version injection")
-			// Vault info not available yet - key creation might still be in progress
-			// Return nil to allow reconciliation to continue and retry later
-			return nil
-		}
-
-		// Check if activeKey.version is already set
-		activeKeyVersionPath := []string{"spec", fieldProperties, "etcd", "dataEncryption", "customerManaged", "kms", "activeKey", "version"}
-		existingVersion, versionExists, err := unstructured.NestedString(hcpCluster.UnstructuredContent(), activeKeyVersionPath...)
-		if err != nil {
-			return err
-		}
-
-		// If version is already set and matches, nothing to do
-		if versionExists && existingVersion == *keyVersion {
-			return nil
-		}
-
-		// If version is set but doesn't match, this is a conflict
-		if versionExists && existingVersion != *keyVersion {
-			setVersion := mutation{
-				location: hcpClusterPath + "." + strings.Join(activeKeyVersionPath, "."),
-				val:      *keyVersion,
-				reason:   fmt.Sprintf("because KeyVault encryption key version was created/updated to %s", *keyVersion),
-			}
-			return Incompatible{
-				mutation: setVersion,
-				userVal:  existingVersion,
-			}
-		}
-
-		// Set the encryption key version
-		setVersion := mutation{
-			location: hcpClusterPath + "." + strings.Join(activeKeyVersionPath, "."),
-			val:      *keyVersion,
-			reason:   fmt.Sprintf("because KeyVault encryption key was created with version %s", *keyVersion),
-		}
-		logMutation(log, setVersion)
-		return unstructured.SetNestedField(hcpCluster.UnstructuredContent(), *keyVersion, activeKeyVersionPath...)
-	}
-}
-
 func setHcpOpenShiftClusterCredentials(_ context.Context, cluster *clusterv1.Cluster, hcpClusterPath string, hcpCluster *unstructured.Unstructured, log logr.Logger) error {
 	// Check if credentials are already defined
 	_, hasUserCreds, err := unstructured.NestedMap(hcpCluster.UnstructuredContent(), "spec", "operatorSpec", "secrets", "userCredentials")
@@ -335,7 +102,7 @@ func setHcpOpenShiftClusterCredentials(_ context.Context, cluster *clusterv1.Clu
 		return nil
 	}
 
-	_, hasAdminCreds, err := unstructured.NestedMap(hcpCluster.UnstructuredContent(), "spec", "operatorSpec", "secrets", fieldAdminCreds)
+	_, hasAdminCreds, err := unstructured.NestedMap(hcpCluster.UnstructuredContent(), "spec", "operatorSpec", "secrets", adminCredentialsField)
 	if err != nil {
 		return err
 	}
@@ -343,21 +110,20 @@ func setHcpOpenShiftClusterCredentials(_ context.Context, cluster *clusterv1.Clu
 		return nil
 	}
 
-	// Set default admin credentials
-	secrets := map[string]interface{}{
-		fieldAdminCreds: map[string]interface{}{
-			"name":   cluster.Name + "-" + string(secret.Kubeconfig),
-			fieldKey: secret.KubeconfigDataName,
-		},
+	// Set default admin credentials. CAPZ reads them and writes the <cluster>-kubeconfig Secret CAPI expects. Only
+	// adminCredentials is set, so other Secrets the user exports in spec.operatorSpec.secrets are kept.
+	adminCredentials := map[string]interface{}{
+		"name":         HcpOpenShiftClusterKubeconfigSecretName(cluster.Name),
+		secretKeyField: secret.KubeconfigDataName,
 	}
 
 	setCreds := mutation{
-		location: hcpClusterPath + ".spec.operatorSpec.secrets",
-		val:      secrets,
-		reason:   noCredsReason,
+		location: hcpClusterPath + ".spec.operatorSpec.secrets." + adminCredentialsField,
+		val:      adminCredentials,
+		reason:   missingCredentialsReason,
 	}
 	logMutation(log, setCreds)
-	return unstructured.SetNestedMap(hcpCluster.UnstructuredContent(), secrets, "spec", "operatorSpec", "secrets")
+	return unstructured.SetNestedMap(hcpCluster.UnstructuredContent(), adminCredentials, "spec", "operatorSpec", "secrets", adminCredentialsField)
 }
 
 func setExternalAuthOwner(_ context.Context, externalAuth *unstructured.Unstructured, hcpClusterName, externalAuthPath string, log logr.Logger) error {

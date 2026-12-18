@@ -28,7 +28,6 @@ import (
 	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/noderefutil"
-	"sigs.k8s.io/cluster-api/controllers/remote"
 	v1beta1conditions "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
 	v1beta1patch "sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -439,7 +438,13 @@ func (s *MachinePoolMachineScope) hasLatestModelApplied(ctx context.Context) (bo
 
 		// this means the ID was a compute gallery image ID
 		if newImage.ComputeGallery != nil {
-			return reflect.DeepEqual(s.instance.Image, newImage), nil
+			// The desired image from the spec has no plan metadata (the user
+			// cannot express it via image.ID), but the observed instance image
+			// may carry plan data populated by the SDK converter. Strip the
+			// plan from the observed copy so the comparison stays correct.
+			instanceImageCopy := s.instance.Image.DeepCopy()
+			instanceImageCopy.ComputeGallery.Plan = nil
+			return reflect.DeepEqual(*instanceImageCopy, newImage), nil
 		}
 	}
 
@@ -490,7 +495,7 @@ func (s *MachinePoolMachineScope) GetNode(ctx context.Context) (*corev1.Node, bo
 
 // GetNodeByObjectReference will fetch a *corev1.Node via a node object reference.
 func (np *workloadClusterProxy) GetNodeByObjectReference(ctx context.Context, nodeRef corev1.ObjectReference) (*corev1.Node, error) {
-	workloadClient, err := getWorkloadClient(ctx, np.Client, np.Cluster)
+	workloadClient, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, np.Client, np.Cluster)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create the workload cluster client")
 	}
@@ -512,7 +517,7 @@ func (np *workloadClusterProxy) GetNodeByProviderID(ctx context.Context, provide
 	)
 	defer done()
 
-	workloadClient, err := getWorkloadClient(ctx, np.Client, np.Cluster)
+	workloadClient, err := getWorkloadClient(ctx, MachinePoolMachineScopeName, np.Client, np.Cluster)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create the workload cluster client")
 	}
@@ -545,14 +550,4 @@ func getNodeByProviderID(ctx context.Context, workloadClient client.Client, prov
 	}
 
 	return nil, nil
-}
-
-func getWorkloadClient(ctx context.Context, c client.Client, cluster client.ObjectKey) (client.Client, error) {
-	ctx, _, done := tele.StartSpanWithLogger(
-		ctx,
-		"scope.MachinePoolMachineScope.getWorkloadClient",
-	)
-	defer done()
-
-	return remote.NewClusterClient(ctx, MachinePoolMachineScopeName, c, cluster)
 }

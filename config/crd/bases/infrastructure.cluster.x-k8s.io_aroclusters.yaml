@@ -3,7 +3,7 @@ apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
-    controller-gen.kubebuilder.io/version: v0.20.0
+    controller-gen.kubebuilder.io/version: v0.23.0
   name: aroclusters.infrastructure.cluster.x-k8s.io
 spec:
   group: infrastructure.cluster.x-k8s.io
@@ -19,15 +19,15 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - description: Cluster to which this AroManagedControl belongs
+    - description: Cluster to which this AROCluster belongs
       jsonPath: .metadata.labels.cluster\.x-k8s\.io/cluster-name
       name: Cluster
       type: string
-    - description: Control plane infrastructure is ready for worker nodes
+    - description: Cluster infrastructure is ready
       jsonPath: .status.ready
       name: Ready
       type: string
-    - description: Control plane infrastructure is provisioned
+    - description: Cluster infrastructure is provisioned
       jsonPath: .status.initialization.provisioned
       name: Provisioned
       type: boolean
@@ -62,8 +62,9 @@ spec:
             description: AROClusterSpec defines the desired state of AROCluster.
             properties:
               controlPlaneEndpoint:
-                description: ControlPlaneEndpoint represents the endpoint used to
-                  communicate with the control plane.
+                description: |-
+                  ControlPlaneEndpoint represents the endpoint used to communicate with the control plane.
+                  It is set from the AROControlPlane's API server URL and kept when that URL is temporarily unavailable.
                 minProperties: 1
                 properties:
                   host:
@@ -80,9 +81,9 @@ spec:
                 type: object
               resources:
                 description: |-
-                  Resources are embedded ASO resources to be managed by this AROCluster.
-                  These typically include ResourceGroup, VirtualNetwork, NetworkSecurityGroup,
-                  VirtualNetworksSubnet, Vault (Key Vault), UserAssignedIdentities, and RoleAssignments.
+                  Resources are embedded ASO resources to be managed by this AROCluster, in the AROCluster's namespace.
+                  The supported kinds are ResourceGroup, VirtualNetwork, VirtualNetworksSubnet, NetworkSecurityGroup,
+                  Vault (Key Vault), VaultKey (Key Vault key), UserAssignedIdentity and RoleAssignment.
                 items:
                   type: object
                   x-kubernetes-preserve-unknown-fields: true
@@ -92,7 +93,9 @@ spec:
             description: AROClusterStatus defines the observed state of AROCluster.
             properties:
               conditions:
-                description: Conditions define the current service state of the AROCluster.
+                description: |-
+                  Conditions define the current service state of the AROCluster: ResourcesReady reports on the resources in
+                  spec.resources and Ready on the overall readiness described for the ready field.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -149,8 +152,8 @@ spec:
                   type: object
                 type: array
               failureDomains:
-                description: FailureDomains specifies a list fo available availability
-                  zones that can be used
+                description: FailureDomains specifies the availability zones that
+                  can be used.
                 items:
                   description: |-
                     FailureDomain is the Schema for Cluster API failure domains.
@@ -182,13 +185,15 @@ spec:
                 properties:
                   provisioned:
                     description: |-
-                      provision is true when the AROCluster provider reports that the infra cluster is provisioned;
-                      A infra cluster is considered provisioned when it has valid endpoint.
+                      provisioned is true when the AROCluster provider reports that the infra cluster is provisioned;
+                      it is set to true the first time the AROCluster is ready and is not reset afterwards.
                       NOTE: this field is part of the Cluster API contract, and it is used to orchestrate initial Machine provisioning.
                     type: boolean
                 type: object
               ready:
-                description: Ready is when the AROControlPlane has a API server URL.
+                description: |-
+                  Ready is true when all resources in spec.resources are ready (the ResourcesReady condition is true), the
+                  control plane endpoint is set and the AROControlPlane is ready. The Ready condition explains why it is false.
                 type: boolean
               resources:
                 description: |-

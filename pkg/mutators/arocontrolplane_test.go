@@ -17,532 +17,148 @@ limitations under the License.
 package mutators
 
 import (
+	"errors"
 	"testing"
 
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/runtime"
-	clusterv1beta1 "sigs.k8s.io/cluster-api/api/core/v1beta1"
-	"sigs.k8s.io/cluster-api/util/secret"
-	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
-	controlv1 "sigs.k8s.io/cluster-api-provider-azure/exp/api/controlplane/v1beta2"
-	infrav1exp "sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta1"
 )
 
-func aroClusterUnstructured(_ *WithT, spec map[string]interface{}) *unstructured.Unstructured {
-	aroCluster := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": infrav1exp.GroupVersion.String(),
-			"kind":       "AROCluster",
-			"metadata": map[string]interface{}{
-				"name": "test-cluster",
-			},
-		},
-	}
+const testHcpAPIVersion = "redhatopenshift.azure.com/v20260901preview"
 
+func hcpUnstructured(kind, name string, spec map[string]interface{}) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetAPIVersion(testHcpAPIVersion)
+	u.SetKind(kind)
+	u.SetName(name)
 	if spec != nil {
-		aroCluster.Object["spec"] = spec
+		u.Object["spec"] = spec
 	}
-
-	return aroCluster
+	return u
 }
 
-func TestSetAROClusterDefaults(t *testing.T) {
+func hcpOpenShiftClusterUnstructured(spec map[string]interface{}) *unstructured.Unstructured {
+	return hcpUnstructured("HcpOpenShiftCluster", "hcp", spec)
+}
+
+func externalAuthUnstructured(spec map[string]interface{}) *unstructured.Unstructured {
+	return hcpUnstructured("HcpOpenShiftClustersExternalAuth", "test-external-auth", spec)
+}
+
+func credentials(name, key string) map[string]interface{} {
+	return map[string]interface{}{"name": name, secretKeyField: key}
+}
+
+func TestHcpOpenShiftClusterKubeconfigSecretName(t *testing.T) {
 	g := NewWithT(t)
+	g.Expect(HcpOpenShiftClusterKubeconfigSecretName("test-cluster")).To(Equal("test-cluster-admin-kubeconfig"))
+}
 
-	scheme := runtime.NewScheme()
-	_ = clusterv1beta1.AddToScheme(scheme)
-	_ = controlv1.AddToScheme(scheme)
+func TestSetHcpOpenShiftClusterDefaults(t *testing.T) {
+	cluster := &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "test-ns"}}
+	defaultSecrets := map[string]interface{}{
+		adminCredentialsField: credentials("test-cluster-admin-kubeconfig", "value"),
+	}
 
-	testCases := []struct {
-		name                   string
-		aroControlPlane        *controlv1.AROControlPlane
-		cluster                *clusterv1beta1.Cluster
-		resources              []*unstructured.Unstructured
-		expectedError          error
-		expectMutationError    bool
-		validateMutatedCluster func(*WithT, *unstructured.Unstructured)
+	testcases := []struct {
+		name            string
+		resources       []*unstructured.Unstructured
+		expectedSecrets map[string]interface{}
+		expectedOwner   map[string]interface{}
+		expectErr       func(*WithT, error)
 	}{
 		{
-			name: "no ARO cluster",
-			aroControlPlane: &controlv1.AROControlPlane{
-				Spec: controlv1.AROControlPlaneSpec{},
-			},
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cluster",
-					Namespace: "default",
-				},
-			},
-			resources:     []*unstructured.Unstructured{},
-			expectedError: ErrNoAROClusterDefined,
-		},
-		{
-			name: "successful mutation",
-			aroControlPlane: &controlv1.AROControlPlane{
-				Spec: controlv1.AROControlPlaneSpec{},
-			},
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cluster",
-					Namespace: "default",
-				},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Pods: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.244.0.0/16"},
-						},
-						Services: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.96.0.0/12"},
-						},
-					},
-				},
-			},
-			resources: []*unstructured.Unstructured{
-				aroClusterUnstructured(g, map[string]interface{}{}),
-			},
-			validateMutatedCluster: func(g *WithT, cluster *unstructured.Unstructured) {
-				// Check service CIDR
-				serviceCIDR, found, err := unstructured.NestedString(cluster.Object, "spec", "networkProfile", "serviceCidr")
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(found).To(BeTrue())
-				g.Expect(serviceCIDR).To(Equal("10.96.0.0/12"))
-
-				// Check pod CIDR
-				podCIDR, found, err := unstructured.NestedString(cluster.Object, "spec", "networkProfile", "podCidr")
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(found).To(BeTrue())
-				g.Expect(podCIDR).To(Equal("10.244.0.0/16"))
-
-				// Check credentials
-				secrets, found, err := unstructured.NestedMap(cluster.Object, "spec", "operatorSpec", "secrets")
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(found).To(BeTrue())
-				g.Expect(secrets).To(HaveKey("adminCredentials"))
+			name:      "no HcpOpenShiftCluster",
+			resources: []*unstructured.Unstructured{externalAuthUnstructured(nil)},
+			expectErr: func(g *WithT, err error) {
+				g.Expect(errors.Is(err, reconcile.TerminalError(nil))).To(BeTrue())
+				g.Expect(errors.Is(err, ErrNoHcpOpenShiftClusterDefined)).To(BeTrue())
 			},
 		},
 		{
-			name: "service CIDR conflict",
-			aroControlPlane: &controlv1.AROControlPlane{
-				Spec: controlv1.AROControlPlaneSpec{},
-			},
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cluster",
-					Namespace: "default",
-				},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Services: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.96.0.0/12"},
-						},
-					},
-				},
-			},
-			resources: []*unstructured.Unstructured{
-				aroClusterUnstructured(g, map[string]interface{}{
-					"networkProfile": map[string]interface{}{
-						"serviceCidr": "10.100.0.0/16",
-					},
-				}),
-			},
-			expectMutationError: true,
+			name:            "defaults the admin credentials to a Secret other than the CAPI kubeconfig",
+			resources:       []*unstructured.Unstructured{hcpOpenShiftClusterUnstructured(map[string]interface{}{})},
+			expectedSecrets: defaultSecrets,
 		},
 		{
-			name: "pod CIDR conflict",
-			aroControlPlane: &controlv1.AROControlPlane{
-				Spec: controlv1.AROControlPlaneSpec{},
-			},
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cluster",
-					Namespace: "default",
-				},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Pods: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.244.0.0/16"},
-						},
-					},
-				},
-			},
-			resources: []*unstructured.Unstructured{
-				aroClusterUnstructured(g, map[string]interface{}{
-					"networkProfile": map[string]interface{}{
-						"podCidr": "10.200.0.0/16",
-					},
-				}),
-			},
-			expectMutationError: true,
-		},
-		{
-			name: "existing user credentials",
-			aroControlPlane: &controlv1.AROControlPlane{
-				Spec: controlv1.AROControlPlaneSpec{},
-			},
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cluster",
-					Namespace: "default",
-				},
-			},
-			resources: []*unstructured.Unstructured{
-				aroClusterUnstructured(g, map[string]interface{}{
-					"operatorSpec": map[string]interface{}{
-						"secrets": map[string]interface{}{
-							"userCredentials": map[string]interface{}{
-								"name": "existing-secret",
-								"key":  "kubeconfig",
-							},
-						},
-					},
-				}),
-			},
-			validateMutatedCluster: func(g *WithT, cluster *unstructured.Unstructured) {
-				// Should preserve existing user credentials
-				secrets, found, err := unstructured.NestedMap(cluster.Object, "spec", "operatorSpec", "secrets")
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(found).To(BeTrue())
-				g.Expect(secrets).To(HaveKey("userCredentials"))
-				g.Expect(secrets).NotTo(HaveKey("adminCredentials"))
+			name: "defaults only the admin credentials, keeping other Secret exports",
+			resources: []*unstructured.Unstructured{hcpOpenShiftClusterUnstructured(map[string]interface{}{
+				"operatorSpec": map[string]interface{}{"secrets": map[string]interface{}{
+					"otherExport": credentials("other", "value"),
+				}},
+			})},
+			expectedSecrets: map[string]interface{}{
+				adminCredentialsField: credentials("test-cluster-admin-kubeconfig", "value"),
+				"otherExport":         credentials("other", "value"),
 			},
 		},
 		{
-			name: "existing admin credentials",
-			aroControlPlane: &controlv1.AROControlPlane{
-				Spec: controlv1.AROControlPlaneSpec{},
+			name: "keeps user defined admin credentials",
+			resources: []*unstructured.Unstructured{hcpOpenShiftClusterUnstructured(map[string]interface{}{
+				"operatorSpec": map[string]interface{}{"secrets": map[string]interface{}{
+					adminCredentialsField: credentials("custom", "kubeconfig"),
+				}},
+			})},
+			expectedSecrets: map[string]interface{}{
+				adminCredentialsField: credentials("custom", "kubeconfig"),
 			},
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "test-cluster",
-					Namespace: "default",
-				},
+		},
+		{
+			name: "keeps user defined user credentials",
+			resources: []*unstructured.Unstructured{hcpOpenShiftClusterUnstructured(map[string]interface{}{
+				"operatorSpec": map[string]interface{}{"secrets": map[string]interface{}{
+					"userCredentials": credentials("custom-user", "value"),
+				}},
+			})},
+			expectedSecrets: map[string]interface{}{
+				"userCredentials": credentials("custom-user", "value"),
 			},
+		},
+		{
+			name: "sets the ExternalAuth owner to the HcpOpenShiftCluster",
 			resources: []*unstructured.Unstructured{
-				aroClusterUnstructured(g, map[string]interface{}{
-					"operatorSpec": map[string]interface{}{
-						"secrets": map[string]interface{}{
-							"adminCredentials": map[string]interface{}{
-								"name": "existing-secret",
-								"key":  "kubeconfig",
-							},
-						},
-					},
-				}),
+				hcpOpenShiftClusterUnstructured(map[string]interface{}{}),
+				externalAuthUnstructured(map[string]interface{}{}),
 			},
-			validateMutatedCluster: func(g *WithT, cluster *unstructured.Unstructured) {
-				// Should preserve existing admin credentials
-				secrets, found, err := unstructured.NestedMap(cluster.Object, "spec", "operatorSpec", "secrets")
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(found).To(BeTrue())
-				g.Expect(secrets).To(HaveKey("adminCredentials"))
-				g.Expect(secrets).NotTo(HaveKey("userCredentials"))
+			expectedSecrets: defaultSecrets,
+			expectedOwner:   map[string]interface{}{"name": "hcp"},
+		},
+		{
+			name: "rejects an ExternalAuth owned by another HcpOpenShiftCluster",
+			resources: []*unstructured.Unstructured{
+				hcpOpenShiftClusterUnstructured(map[string]interface{}{}),
+				externalAuthUnstructured(map[string]interface{}{"owner": map[string]interface{}{"name": "other"}}),
+			},
+			expectErr: func(g *WithT, err error) {
+				g.Expect(errors.As(err, &Incompatible{})).To(BeTrue())
 			},
 		},
 	}
 
-	for _, tc := range testCases {
+	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			g := NewWithT(t)
-
-			fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
-			mutator := SetAROClusterDefaults(fakeClient, tc.aroControlPlane, tc.cluster)
-
-			err := mutator(t.Context(), tc.resources)
-
-			if tc.expectedError != nil {
+			err := SetHcpOpenShiftClusterDefaults(cluster)(t.Context(), tc.resources)
+			if tc.expectErr != nil {
 				g.Expect(err).To(HaveOccurred())
-				g.Expect(err).To(Equal(reconcile.TerminalError(tc.expectedError)))
+				tc.expectErr(g, err)
 				return
 			}
-
-			if tc.expectMutationError {
-				g.Expect(err).To(HaveOccurred())
-				g.Expect(err).To(BeAssignableToTypeOf(Incompatible{}))
-				return
-			}
-
 			g.Expect(err).NotTo(HaveOccurred())
 
-			if tc.validateMutatedCluster != nil && len(tc.resources) > 0 {
-				tc.validateMutatedCluster(g, tc.resources[0])
-			}
-		})
-	}
-}
+			secrets, found, err := unstructured.NestedMap(tc.resources[0].Object, "spec", "operatorSpec", "secrets")
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(found).To(BeTrue())
+			g.Expect(secrets).To(Equal(tc.expectedSecrets))
 
-func TestSetAROClusterServiceCIDR(t *testing.T) {
-	g := NewWithT(t)
-
-	testCases := []struct {
-		name                string
-		cluster             *clusterv1beta1.Cluster
-		aroCluster          *unstructured.Unstructured
-		expectError         bool
-		expectedServiceCIDR string
-	}{
-		{
-			name: "no cluster network",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: nil,
-				},
-			},
-			aroCluster:  aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError: false,
-		},
-		{
-			name: "no services config",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Services: nil,
-					},
-				},
-			},
-			aroCluster:  aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError: false,
-		},
-		{
-			name: "empty CIDR blocks",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Services: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{},
-						},
-					},
-				},
-			},
-			aroCluster:  aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError: false,
-		},
-		{
-			name: "successful service CIDR setting",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Services: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.96.0.0/12"},
-						},
-					},
-				},
-			},
-			aroCluster:          aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError:         false,
-			expectedServiceCIDR: "10.96.0.0/12",
-		},
-		{
-			name: "conflicting service CIDR",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Services: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.96.0.0/12"},
-						},
-					},
-				},
-			},
-			aroCluster: aroClusterUnstructured(g, map[string]interface{}{
-				"networkProfile": map[string]interface{}{
-					"serviceCidr": "10.100.0.0/16",
-				},
-			}),
-			expectError: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-
-			err := setAROClusterServiceCIDR(t.Context(), tc.cluster, "spec.resources[0]", tc.aroCluster)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-				g.Expect(err).To(BeAssignableToTypeOf(Incompatible{}))
-			} else {
+			if tc.expectedOwner != nil {
+				owner, found, err := unstructured.NestedMap(tc.resources[1].Object, "spec", "owner")
 				g.Expect(err).NotTo(HaveOccurred())
-
-				if tc.expectedServiceCIDR != "" {
-					serviceCIDR, found, err := unstructured.NestedString(tc.aroCluster.Object, "spec", "networkProfile", "serviceCidr")
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(found).To(BeTrue())
-					g.Expect(serviceCIDR).To(Equal(tc.expectedServiceCIDR))
-				}
-			}
-		})
-	}
-}
-
-func TestSetAROClusterPodCIDR(t *testing.T) {
-	g := NewWithT(t)
-
-	testCases := []struct {
-		name            string
-		cluster         *clusterv1beta1.Cluster
-		aroCluster      *unstructured.Unstructured
-		expectError     bool
-		expectedPodCIDR string
-	}{
-		{
-			name: "no cluster network",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: nil,
-				},
-			},
-			aroCluster:  aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError: false,
-		},
-		{
-			name: "successful pod CIDR setting",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Pods: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.244.0.0/16"},
-						},
-					},
-				},
-			},
-			aroCluster:      aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError:     false,
-			expectedPodCIDR: "10.244.0.0/16",
-		},
-		{
-			name: "conflicting pod CIDR",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-				Spec: clusterv1beta1.ClusterSpec{
-					ClusterNetwork: &clusterv1beta1.ClusterNetwork{
-						Pods: &clusterv1beta1.NetworkRanges{
-							CIDRBlocks: []string{"10.244.0.0/16"},
-						},
-					},
-				},
-			},
-			aroCluster: aroClusterUnstructured(g, map[string]interface{}{
-				"networkProfile": map[string]interface{}{
-					"podCidr": "10.200.0.0/16",
-				},
-			}),
-			expectError: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-
-			err := setAROClusterPodCIDR(t.Context(), tc.cluster, "spec.resources[0]", tc.aroCluster)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-				g.Expect(err).To(BeAssignableToTypeOf(Incompatible{}))
-			} else {
-				g.Expect(err).NotTo(HaveOccurred())
-
-				if tc.expectedPodCIDR != "" {
-					podCIDR, found, err := unstructured.NestedString(tc.aroCluster.Object, "spec", "networkProfile", "podCidr")
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(found).To(BeTrue())
-					g.Expect(podCIDR).To(Equal(tc.expectedPodCIDR))
-				}
-			}
-		})
-	}
-}
-
-func TestSetAROClusterCredentials(t *testing.T) {
-	g := NewWithT(t)
-
-	testCases := []struct {
-		name              string
-		cluster           *clusterv1beta1.Cluster
-		aroCluster        *unstructured.Unstructured
-		expectError       bool
-		expectCredentials bool
-		credentialsType   string
-	}{
-		{
-			name: "no existing credentials",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-			},
-			aroCluster:        aroClusterUnstructured(g, map[string]interface{}{}),
-			expectError:       false,
-			expectCredentials: true,
-			credentialsType:   "adminCredentials",
-		},
-		{
-			name: "existing user credentials",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-			},
-			aroCluster: aroClusterUnstructured(g, map[string]interface{}{
-				"operatorSpec": map[string]interface{}{
-					"secrets": map[string]interface{}{
-						"userCredentials": map[string]interface{}{
-							"name": "existing-secret",
-							"key":  "kubeconfig",
-						},
-					},
-				},
-			}),
-			expectError: false,
-		},
-		{
-			name: "existing admin credentials",
-			cluster: &clusterv1beta1.Cluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-cluster", Namespace: "default"},
-			},
-			aroCluster: aroClusterUnstructured(g, map[string]interface{}{
-				"operatorSpec": map[string]interface{}{
-					"secrets": map[string]interface{}{
-						"adminCredentials": map[string]interface{}{
-							"name": "existing-secret",
-							"key":  "kubeconfig",
-						},
-					},
-				},
-			}),
-			expectError: false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			g := NewWithT(t)
-
-			err := setAROClusterCredentials(t.Context(), tc.cluster, "spec.resources[0]", tc.aroCluster)
-
-			if tc.expectError {
-				g.Expect(err).To(HaveOccurred())
-			} else {
-				g.Expect(err).NotTo(HaveOccurred())
-
-				if tc.expectCredentials {
-					secrets, found, err := unstructured.NestedMap(tc.aroCluster.Object, "spec", "operatorSpec", "secrets")
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(found).To(BeTrue())
-					g.Expect(secrets).To(HaveKey(tc.credentialsType))
-
-					adminCreds := secrets[tc.credentialsType].(map[string]interface{})
-					expectedSecretName := tc.cluster.Name + "-" + string(secret.Kubeconfig)
-					g.Expect(adminCreds["name"]).To(Equal(expectedSecretName))
-					g.Expect(adminCreds["key"]).To(Equal(secret.KubeconfigDataName))
-				}
+				g.Expect(found).To(BeTrue())
+				g.Expect(owner).To(Equal(tc.expectedOwner))
 			}
 		})
 	}

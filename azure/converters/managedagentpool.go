@@ -17,12 +17,9 @@ limitations under the License.
 package converters
 
 import (
-	// NOTE: when the hub API version is updated, verify the
-	// ManagedClusterAgentPoolProfile below has every field defined. If a field
-	// isn't defined, the agent pool will be created with a zero/null value, and
-	// then updated to the user-defined value. If the field is immutable, this
-	// update will fail. The linter should catch if there are missing fields,
-	// but verify that check is actually working.
+	// Keep this conversion aligned with the ASO hub profile. exhaustruct is
+	// configured for this type, and the converter test covers fields added by
+	// newer ASO APIs.
 	asocontainerservicev1hub "github.com/Azure/azure-service-operator/v2/api/containerservice/v20260501/storage"
 	"k8s.io/utils/ptr"
 )

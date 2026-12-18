@@ -31,7 +31,7 @@ is_workload_identity_enabled() {
 export MGMT_CLUSTER_NAME="${MGMT_CLUSTER_NAME:-aks-mgmt-$(date +%s)}" # management cluster name
 export AKS_RESOURCE_GROUP="${AKS_RESOURCE_GROUP:-"${MGMT_CLUSTER_NAME}"}" # resource group name
 export AKS_NODE_RESOURCE_GROUP="${AKS_RESOURCE_GROUP}-nodes"
-export AKS_MGMT_KUBERNETES_VERSION="${AKS_MGMT_KUBERNETES_VERSION:-v1.33.2}"
+export AKS_MGMT_KUBERNETES_VERSION="${AKS_MGMT_KUBERNETES_VERSION:-1.35}"
 export AZURE_LOCATION="${AZURE_LOCATION:-westus2}"
 export AKS_NODE_VM_SIZE="${AKS_NODE_VM_SIZE:-"Standard_B2s"}"
 export AKS_NODE_COUNT="${AKS_NODE_COUNT:-2}"
@@ -207,18 +207,18 @@ create_aks_cluster() {
     export USER_IDENTITY
 
     echo "assigning user-assigned managed identity to the AKS cluster"
-    
+
     # Wait for any ongoing cluster operations to complete before proceeding
     echo "waiting for cluster to be in a ready state"
     az aks wait --resource-group "${AKS_RESOURCE_GROUP}" --name "${MGMT_CLUSTER_NAME}" --created --timeout 600 --only-show-errors
-    
+
     # Temporarily mitigate PDB issues by scaling up metrics-server before the update
     echo "temporarily scaling up metrics-server to avoid PDB drain issues"
     kubectl scale deployment metrics-server --replicas=3 -n kube-system || true
-    
+
     # Wait a moment for the pods to be scheduled
     sleep 15
-    
+
     # Retry the managed identity assignment with exponential backoff
     retry_count=0
     max_retries=5
@@ -236,13 +236,13 @@ create_aks_cluster() {
         kubectl scale deployment metrics-server --replicas=2 -n kube-system || true
         exit 1
       fi
-      
+
       # Exponential backoff with jitter: base_sleep * (2^retry_count) + random(0-10)
       sleep_time=$((base_sleep * (1 << retry_count) + RANDOM % 11))
       echo "Attempt $retry_count failed, retrying in $sleep_time seconds..."
       sleep $sleep_time
     done
-    
+
     # Restore original metrics-server replica count
     echo "restoring metrics-server to original replica count"
     kubectl scale deployment metrics-server --replicas=2 -n kube-system || true
@@ -311,6 +311,12 @@ create_aks_cluster() {
     echo "skipping contributor role assignment for user-provided managed identity (assuming it already has necessary permissions)"
   else
     echo "assigning contributor role to managed identity over the $AZURE_SUBSCRIPTION_ID subscription"
+    # Contributor is the only role this identity needs for the CI flavors run with an AKS
+    # management cluster, so it is deliberately not granted any role that can write role
+    # assignments. CAPZ creates role assignments only for AzureMachines and AzureMachinePools
+    # with a SystemAssigned identity, and the CI templates use UserAssigned identities instead.
+    # Jobs that apply ASO RoleAssignment resources use a kind management cluster, where
+    # kind-with-registry.sh grants a narrowly conditioned role for that.
     # Note: Even though --assignee-principal-type ServicePrincipal is specified, this does not mean that the role assignment is for a secret of type service principal.
     # Creating a role assignment for a managed identity using other assignee-principal-type from (Group, User, ForeignGroup) will lead to RBAC error.
     # To avoid RBAC error, we need to assign the role to the managed identity using the --assignee-principal-type ServicePrincipal.

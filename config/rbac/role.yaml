@@ -266,6 +266,7 @@ rules:
 - apiGroups:
   - keyvault.azure.com
   resources:
+  - vaultkeys
   - vaults
   verbs:
   - create
@@ -274,6 +275,15 @@ rules:
   - list
   - patch
   - update
+  - watch
+- apiGroups:
+  - keyvault.azure.com
+  resources:
+  - vaultkeys/status
+  - vaults/status
+  verbs:
+  - get
+  - list
   - watch
 - apiGroups:
   - kubernetesconfiguration.azure.com
@@ -338,6 +348,7 @@ rules:
   resources:
   - bastionhosts/status
   - natgateways/status
+  - networksecuritygroups/status
   - privateendpoints/status
   - privatelinkservices/status
   - virtualnetworks/status

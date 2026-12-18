@@ -55,7 +55,7 @@ linters:
     goconst:
       # goconst now counts occurrences package-wide. Ignore common strings that
       # are intentionally not constants to avoid noise from this newer behavior.
-      ignore-string-values: '^(1\.0|true|1\.28\.12|cncf-upstream|containerd|Cluster|vmss|azure\.json|AzureManagedMachinePool|MachinePool|test-cluster|custom-vnet|my-vnet|spec|name)$'
+      ignore-string-values: '^(1\.0|true|1\.28\.12|cncf-upstream|containerd|Cluster|vmss|azure\.json|AzureManagedMachinePool|MachinePool|test-cluster|custom-vnet|my-vnet|spec|name|metadata|properties)$'
     exhaustruct:
       include:
         # Hub ASO agent pools should be fully defined to prevent unnecessary updates
@@ -168,6 +168,7 @@ linters:
             - sigs.k8s.io/cluster-api-provider-azure/exp/api/v1beta1$
             - sigs.k8s.io/cluster-api-provider-azure/internal/exp/webhooks$
             - sigs.k8s.io/cluster-api/api/core/v1beta1$
+            - sigs.k8s.io/cluster-api/api/core/v1beta2$
     nolintlint:
       require-specific: true
       allow-unused: false
@@ -396,10 +397,6 @@ linters:
       - linters:
           - staticcheck
         text: 'SA1019: (env|mgr|testEnv).GetEventRecorderFor is deprecated'
-      # Ignore remote.NewClusterClient deprecation pending migration to ClusterCache.
-      - linters:
-          - staticcheck
-        text: 'SA1019: remote.NewClusterClient is deprecated'
       # Ignore CAPZ v1beta1 deprecations (SharedGallery, VMState) still used for backward compatibility.
       - linters:
           - staticcheck

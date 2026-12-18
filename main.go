@@ -24,25 +24,20 @@ import (
 	"time"
 
 	// +kubebuilder:scaffold:imports
-	asoauthorizationv1api20220401 "github.com/Azure/azure-service-operator/v2/api/authorization/v1api20220401"
 	asocontainerservicev1api20240901 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20240901"
 	asocontainerservicev1api20250301 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20250301"
 	asocontainerservicev1api20250801 "github.com/Azure/azure-service-operator/v2/api/containerservice/v1api20250801"
 	asocontainerservicev1api20251002preview "github.com/Azure/azure-service-operator/v2/api/containerservice/v20251002preview"
-	asokeyvaultv1 "github.com/Azure/azure-service-operator/v2/api/keyvault/v1api20230701"
+	asocontainerservicev20260501 "github.com/Azure/azure-service-operator/v2/api/containerservice/v20260501"
 	asokubernetesconfigurationv1 "github.com/Azure/azure-service-operator/v2/api/kubernetesconfiguration/v1api20230501"
-	asomanagedidentityv1api20230131 "github.com/Azure/azure-service-operator/v2/api/managedidentity/v1api20230131"
 	asonetworkv1api20201101 "github.com/Azure/azure-service-operator/v2/api/network/v1api20201101"
 	asonetworkv1api20220701 "github.com/Azure/azure-service-operator/v2/api/network/v1api20220701"
-	asoredhatopenshiftv2026preview "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
-	asoredhatopenshiftv2026previewhub "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview/storage"
+	asoredhatopenshiftv2026 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20260901preview"
 	asoredhatopenshiftv20261001 "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20261001"
-	asoredhatopenshiftv20261001hub "github.com/Azure/azure-service-operator/v2/api/redhatopenshift/v20261001/storage"
 	asoresourcesv1 "github.com/Azure/azure-service-operator/v2/api/resources/v1api20200601"
 	"github.com/spf13/pflag"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 	cgrecord "k8s.io/client-go/tools/record"
@@ -52,7 +47,7 @@ import (
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/controllers/clustercache"
 	"sigs.k8s.io/cluster-api/controllers/remote"
-	capifeature "sigs.k8s.io/cluster-api/feature"
+	capifeature "sigs.k8s.io/cluster-api/pkg/features"
 	"sigs.k8s.io/cluster-api/util/flags"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -93,20 +88,16 @@ func init() {
 	_ = clusterv1.AddToScheme(scheme)
 	_ = bootstrapv1.AddToScheme(scheme)
 	_ = asoresourcesv1.AddToScheme(scheme)
-	_ = asoauthorizationv1api20220401.AddToScheme(scheme)
 	_ = asocontainerservicev1api20250801.AddToScheme(scheme)
 	_ = asonetworkv1api20220701.AddToScheme(scheme)
 	_ = asonetworkv1api20201101.AddToScheme(scheme)
 	_ = asocontainerservicev1api20250301.AddToScheme(scheme)
 	_ = asocontainerservicev1api20251002preview.AddToScheme(scheme)
+	_ = asocontainerservicev20260501.AddToScheme(scheme)
 	_ = asocontainerservicev1api20240901.AddToScheme(scheme)
-	_ = asokeyvaultv1.AddToScheme(scheme)
 	_ = asokubernetesconfigurationv1.AddToScheme(scheme)
-	_ = asomanagedidentityv1api20230131.AddToScheme(scheme)
-	utilruntime.Must(asoredhatopenshiftv2026preview.AddToScheme(scheme))
-	utilruntime.Must(asoredhatopenshiftv2026previewhub.AddToScheme(scheme))
-	utilruntime.Must(asoredhatopenshiftv20261001.AddToScheme(scheme))
-	utilruntime.Must(asoredhatopenshiftv20261001hub.AddToScheme(scheme))
+	_ = asoredhatopenshiftv2026.AddToScheme(scheme)
+	_ = asoredhatopenshiftv20261001.AddToScheme(scheme)
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -133,6 +124,7 @@ var (
 	timeouts                           reconciler.Timeouts
 	enableTracing                      bool
 	disableControllersOrWebhooks       []string
+	identityCertPathAllowedDirs        []string
 )
 
 // InitFlags initializes all command-line flags.
@@ -285,6 +277,13 @@ func InitFlags(fs *pflag.FlagSet) {
 		"Comma-separated list of controllers or webhooks to disable. The list can contain the following values: DisableASOSecretController,DisableAzureJSONMachineController",
 	)
 
+	fs.StringSliceVar(&identityCertPathAllowedDirs,
+		azure.IdentityCertPathAllowedDirsFlag,
+		[]string{},
+		"Comma-separated list of absolute, non-nested directories, without \"..\", that AzureClusterIdentity spec.certPath may use. "+
+			"Only operator-mounted certificate directories belong here. If unset, spec.certPath is rejected and certificates must be referenced through spec.clientSecret.",
+	)
+
 	flags.AddManagerOptions(fs, &managerOptions)
 
 	feature.MutableGates.AddFlag(fs)
@@ -325,6 +324,11 @@ func main() {
 
 	tlsOptions, metricsOptions, err := flags.GetManagerOptions(managerOptions)
 	if err != nil {
+		setupLog.Error(err, "Unable to start manager: invalid flags")
+		os.Exit(1)
+	}
+
+	if err := azure.SetIdentityCertPathAllowedDirs(identityCertPathAllowedDirs); err != nil {
 		setupLog.Error(err, "Unable to start manager: invalid flags")
 		os.Exit(1)
 	}
@@ -624,6 +628,12 @@ func registerControllers(ctx context.Context, mgr manager.Manager) {
 	}
 
 	var workloadClusterCache clustercache.ClusterCache
+	getWorkloadClusterCache := func() clustercache.ClusterCache {
+		if workloadClusterCache == nil {
+			workloadClusterCache = newWorkloadClusterCache(ctx, mgr)
+		}
+		return workloadClusterCache
+	}
 	if feature.Gates.Enabled(feature.ASOAPI) {
 		if err := (&controllers.AzureASOManagedClusterReconciler{
 			Client:           mgr.GetClient(),
@@ -642,14 +652,10 @@ func registerControllers(ctx context.Context, mgr manager.Manager) {
 			os.Exit(1)
 		}
 
-		if workloadClusterCache == nil {
-			workloadClusterCache = newWorkloadClusterCache(ctx, mgr)
-		}
-
 		if err := (&controllers.AzureASOManagedMachinePoolReconciler{
 			Client:           mgr.GetClient(),
 			WatchFilterValue: watchFilterValue,
-			Tracker:          workloadClusterCache,
+			Tracker:          getWorkloadClusterCache(),
 		}).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: azureMachinePoolConcurrency}); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "AzureASOManagedMachinePool")
 			os.Exit(1)
@@ -679,48 +685,22 @@ func registerControllers(ctx context.Context, mgr manager.Manager) {
 			os.Exit(1)
 		}
 
-		if err := (&infrav1beta2exp.AROCluster{}).SetupWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "AROCluster")
-			os.Exit(1)
-		}
-
-		aroControlPlaneCache, err := coalescing.NewRequestCache(debouncingTimer)
-		if err != nil {
-			setupLog.Error(err, "failed to build aroControlPlaneCache ReconcileCache")
-		}
-
 		if err := (&infrav1controllersexp.AROControlPlaneReconciler{
 			Client:           mgr.GetClient(),
 			WatchFilterValue: watchFilterValue,
-			CredentialCache:  credCache,
 			Timeouts:         timeouts,
-		}).SetupWithManager(ctx, mgr, controllers.Options{Options: controller.Options{MaxConcurrentReconciles: azureClusterConcurrency}, Cache: aroControlPlaneCache}); err != nil {
+		}).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: azureClusterConcurrency}); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "AROControlPlane")
 			os.Exit(1)
 		}
-
-		if err := cplanev1beta2exp.SetupAROControlPlaneWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "unable to create webhook", "webhook", "AROControlPlane")
-			os.Exit(1)
-		}
-
 		if feature.Gates.Enabled(capifeature.MachinePool) {
-			if workloadClusterCache == nil {
-				workloadClusterCache = newWorkloadClusterCache(ctx, mgr)
-			}
 			if err := infrav1controllersexp.NewAROMachinePoolReconciler(
 				mgr.GetClient(),
-				mgr.GetEventRecorderFor("aromachinepoolmachine-reconciler"),
 				timeouts,
 				watchFilterValue,
-				workloadClusterCache,
-			).SetupWithManager(ctx, mgr, controllers.Options{Options: controller.Options{MaxConcurrentReconciles: azureClusterConcurrency}, Cache: aroControlPlaneCache}); err != nil {
+				getWorkloadClusterCache(),
+			).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: azureMachinePoolConcurrency}); err != nil {
 				setupLog.Error(err, "unable to create controller", "controller", "AROMachinePool")
-				os.Exit(1)
-			}
-
-			if err := infrav1beta2exp.SetupAROMachinePoolWebhookWithManager(mgr); err != nil {
-				setupLog.Error(err, "unable to create webhook", "webhook", "AROMachinePool")
 				os.Exit(1)
 			}
 		}
@@ -810,6 +790,23 @@ func registerWebhooks(mgr manager.Manager) {
 			setupLog.Error(err, "unable to create webhook", "webhook", "AzureASOManagedMachinePool")
 			os.Exit(1)
 		}
+	}
+
+	// The ARO webhooks are registered regardless of the ARO feature gate, because their webhook configurations
+	// are always installed. They reject creates while the gate is disabled and allow cleanup of existing objects.
+	if err := (&expwebhooks.AROClusterWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROCluster")
+		os.Exit(1)
+	}
+
+	if err := (&expwebhooks.AROMachinePoolWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROMachinePool")
+		os.Exit(1)
+	}
+
+	if err := (&expwebhooks.AROControlPlaneWebhook{}).SetupWebhookWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create webhook", "webhook", "AROControlPlane")
+		os.Exit(1)
 	}
 
 	if err := mgr.AddReadyzCheck("webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {

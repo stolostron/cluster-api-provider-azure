@@ -30,6 +30,12 @@ patches:
       - op: replace # CAPZ lets ASO install and manage its own CRDs; users can extend the set via ADDITIONAL_ASO_CRDS (';'-delimited). The ADDITIONAL_ASO_CRDS default duplicates a base pattern so that, when the variable is unset, the value still parses as a non-empty list of fully-matching patterns (ASO rejects empty/whitespace pattern entries).
         path: /spec/template/spec/containers/0/args/9
         value: --crd-pattern=containerservice.azure.com/FleetsMember;containerservice.azure.com/MaintenanceConfiguration;containerservice.azure.com/ManagedCluster;containerservice.azure.com/ManagedClustersAgentPool;kubernetesconfiguration.azure.com/Extension;network.azure.com/BastionHost;network.azure.com/NatGateway;network.azure.com/PrivateEndpoint;network.azure.com/PrivateLinkService;network.azure.com/VirtualNetwork;network.azure.com/VirtualNetworksSubnet;resources.azure.com/ResourceGroup;${ADDITIONAL_ASO_CRDS:=resources.azure.com/ResourceGroup}
+      - op: test
+        path: /spec/template/spec/containers/0/args/10
+        value: --crd-labels=
+      - op: replace # ASO applies these labels to every CRD it manages (ASO v2.21.0+).
+        path: /spec/template/spec/containers/0/args/10
+        value: --crd-labels=cluster.x-k8s.io/provider=infrastructure-azure
       - op: replace
         path: /spec/template/spec/containers/0/startupProbe
         value:
