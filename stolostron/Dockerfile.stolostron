@@ -1,4 +1,4 @@
-FROM registry.access.redhat.com/ubi8/go-toolset:1.27.5-1797532185@sha256:94c0579a1240b54db43feddf7013938d8b359cc0d2ba94e87301cfe6f424adad AS toolchain
+FROM registry.access.redhat.com/ubi8/go-toolset:1.27.5-1797892278@sha256:1ba630d2b91323aa8075f9182a8b3b62103054f22bace5867ce6e71b6906889f AS toolchain
 
 # Run this with docker build --build_arg $(go env GOPROXY) to override the goproxy
 ARG goproxy=https://proxy.golang.org
