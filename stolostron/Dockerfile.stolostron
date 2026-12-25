@@ -32,7 +32,7 @@ RUN /usr/bin/strip ./manager
 # built with CGO_ENABLED=1 and the payload FIPS checks require a FIPS-certified
 # crypto library (libcrypto.so / usr/lib64/ossl-modules/fips.so) in the runtime
 # image, which ubi-micro does not ship.
-FROM registry.redhat.io/ubi9/ubi-minimal:9.9-1797496055@sha256:47b58c9be571650bbf7007cd1a8249889cf72c0bfc2b01e62256284911d9d986
+FROM registry.redhat.io/ubi9/ubi-minimal:9.9-1798010985@sha256:66d1fdeeb28ccb47a769750494fddba2b23ddbca7dc3958f67ede3ff1d501b3d
 COPY --from=builder /workspace/manager /manager
 USER 65532:65532
 ENTRYPOINT ["/manager"]
